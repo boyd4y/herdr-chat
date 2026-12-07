@@ -4,7 +4,7 @@
 // - default: Refined, keyboard-first full-stage Group Chat canvas.
 
 import { View, div, image, svg } from "gpui-kit";
-import { Input, InputState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
+import { Input, InputState, ScrollHandle, Scrollbar, TextView, h_flex, v_flex } from "gpui-base";
 import {
   agents as herdrAgents, checking, closeOverlay, exec, focused, layout, openOverlay,
   panes, pickFiles, props, run, setShared, shared, spaces, terminals, theme, watchFolder,
@@ -853,9 +853,11 @@ export default class HerdrChat extends View {
               ))
               .when(candidates.length > 0, box => {
                 const listH = Math.min(252, candidates.length * 34 + Math.max(0, candidates.length - 1) * 2);
+                const scrollable = candidates.length * 34 + Math.max(0, candidates.length - 1) * 2 > listH;
                 return box.child(
-                  div().w_full().h(listH).relative()
-                    .child(v_flex().id("chat-mention-list").absolute().inset_0().overflow_y_scrollbar().mode("always").track_scroll(this.pickerScroll).gap(2)
+                  v_flex().w_full().h(listH).relative()
+                    .child(v_flex().id("chat-mention-list").size_full().overflow_y_scroll().track_scroll(this.pickerScroll).gap(2)
+                      .when(scrollable, el => el.pr(10))
                       .children(candidates.map((agent, idx) => {
                         const active = idx === this.mentionIndex;
                         const title = agent.displayName || `@${agent.handle}`;
@@ -872,7 +874,8 @@ export default class HerdrChat extends View {
                           .child(h_flex().flex_none().gap(7).items_center()
                             .child(div().text_size(11).text_color(t.dim).child(`@${agent.handle}`))
                             .child(this.statusGlyph(agent.status, t)));
-                      }))),
+                      })))
+                    .when(scrollable, el => el.child(Scrollbar.vertical("chat-mention-list").mode("always").absolute().inset_0())),
                 );
               }),
           ))
