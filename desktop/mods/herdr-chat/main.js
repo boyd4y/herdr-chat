@@ -11,7 +11,7 @@ import {
 } from "herdr";
 import {
   activeMemberSignals, chatArgv, composeMessageWithFiles, fileBaseName,
-  filterMentionCandidates, formatLocalTime, formatMessageMarkdown,
+  filterMentionCandidates, formatLocalTime, formatMessageMarkdown, isImagePath,
   liveAgentsFromTerminals, memberNoReplyHint, mentionQueryAtCursor,
   mergeAttachedFiles, stepIndex, unreadCount, visibleWindow,
 } from "./model.js";
@@ -113,8 +113,7 @@ export default class HerdrChat extends View {
       this.composer.on("focus", (_e, cx) => { this.composerFocused = true; cx.notify(); });
       this.composer.on("blur", (_e, cx) => { this.composerFocused = false; cx.notify(); });
       this.composer.on("paste_other", (_e, cx) => {
-        this.composerHint = "Use the file button or drag & drop files onto chat to attach images/files.";
-        cx.notify();
+        cx.spawn(async cx => { await this.attachFromClipboard(cx); });
       });
       this.composer.on("submit", (_e, cx) => {
         const candidates = this.currentCandidates();
@@ -200,6 +199,22 @@ export default class HerdrChat extends View {
     this.composerHint = null;
     this.composer?.focus();
     cx.notify();
+  }
+
+  async attachFromClipboard(cx) {
+    try {
+      const data = JSON.parse(await runChatCli(["clipboard-attach", "--json"]));
+      if (data?.paths?.length) {
+        this.attachedFiles = mergeAttachedFiles(this.attachedFiles, data.paths);
+        this.composerHint = null;
+        this.composer?.focus();
+      } else {
+        this.composerHint = "No image or file found on clipboard.";
+      }
+    } catch (err) {
+      this.composerHint = err instanceof Error ? err.message : String(err);
+    }
+    if (!this.closed) cx.notify();
   }
 
   removeAttachedFile(path, cx) {
@@ -641,6 +656,11 @@ export default class HerdrChat extends View {
             return;
           }
         }
+        if ((e.modifiers.platform || e.modifiers.control) && e.modifiers.shift && k === "v") {
+          cx.stop_propagation();
+          cx.spawn(async cx => { await this.attachFromClipboard(cx); });
+          return;
+        }
         if (e.modifiers.alt && (k === "up" || k === "down") && this.rooms.length > 1) {
           const idx = this.rooms.findIndex(r => r.id === room.id);
           const next = this.rooms[stepIndex(idx, k === "down" ? 1 : -1, this.rooms.length)];
@@ -806,7 +826,9 @@ export default class HerdrChat extends View {
               .children(this.attachedFiles.map((filePath, idx) =>
                 h_flex().id(`att-${idx}`).h(26).pl(8).pr(5).gap(6).rounded(7).bg(t.surface).border_1().border_color(t.border)
                   .items_center().tooltip(filePath)
-                  .child(svg(ICON("file-text")).size(12).flex_none().text_color(t.muted))
+                  .child(isImagePath(filePath)
+                    ? image(filePath).size(18).flex_none().rounded(4)
+                    : svg(ICON("file-text")).size(12).flex_none().text_color(t.muted))
                   .child(div().max_w(220).truncate().text_size(11.5).text_color(t.foreground).child(fileBaseName(filePath)))
                   .child(div().id(`att-rm-${idx}`).size(18).rounded(4).flex().items_center().justify_center().cursor_pointer()
                     .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.blocked))
@@ -875,7 +897,7 @@ export default class HerdrChat extends View {
                 .on_click((_e, cx) => { if (canSend) cx.spawn(async cx => { await this.sendMessage(cx); }); })
                 .child(this.busy ? "Sending…" : "Send")))
             .child(h_flex().px(6).items_center().justify_between().text_size(10.5).text_color(t.dim)
-              .child("Only explicit @mentions wake agents · ↑↓ move · ↵ / Tab insert · Drag files to attach")
+              .child("Only explicit @mentions wake agents · ↑↓ move · ↵ / Tab insert · Paste image (⌘V) or drag files")
               .child("Alt+↑↓ switch room")))));
   }
 

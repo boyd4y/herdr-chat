@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { existsSync, readFileSync } from "node:fs";
+import { extractClipboardAttachments } from "./clipboard.ts";
 import { daemonStatus, serveDaemon, startDaemon, stopDaemon, wakeDaemon } from "./daemon.ts";
 import { discoverLiveAgents, resolveMention } from "./discovery.ts";
 import { realHcClient } from "./hc.ts";
@@ -322,6 +323,11 @@ async function main(argv: string[]): Promise<number> {
     case "tui": {
       await runChatTui(rest[0]);
       return 0;
+    }
+    case "clipboard-attach": {
+      const p = parseArgs(rest, []);
+      const res = extractClipboardAttachments(chatHome());
+      return printOut(p, res, res.paths.join("\n"));
     }
     default:
       throw new ChatError(`Unknown command "${cmd}". Run "herdr-chat --help" for usage.`);

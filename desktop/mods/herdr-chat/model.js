@@ -128,6 +128,11 @@ export function fileBaseName(path) {
   return clean.split("/").pop() || clean;
 }
 
+/** True when the path has a common bitmap image extension suitable for thumbnail preview. */
+export function isImagePath(path) {
+  return /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(String(path || ""));
+}
+
 /** Appends deduplicated file paths to an existing attachment list. */
 export function mergeAttachedFiles(existing, incoming) {
   const seen = new Set(existing ?? []);
