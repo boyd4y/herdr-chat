@@ -145,3 +145,18 @@ test("ambiguous mentions are never guessed and paused rooms stop waking agents",
   expect(pausedRes).toEqual([expect.objectContaining({ state: "paused" })]);
   expect(sent).toHaveLength(0);
 }));
+
+test("unmatched @words in agent prose do not emit notices, while human typos do", () => withTempHome(home => {
+  const t1 = makeTerminal({ address: "t1", status: { app: "codex", state: "idle" }, labels: { where: "repo1 / 1" } });
+  const { client } = fakeHc([t1]);
+  createRoom("prose", { home });
+
+  appendMessage("prose", { text: "Displays no @mention and uses @types/node", from: "repo1", fromType: "agent", fromTerminal: "t1", home });
+  expect(routeRoom("prose", client, { home })).toEqual([]);
+  expect(loadRoom("prose", home).notices ?? []).toEqual([]);
+
+  appendMessage("prose", { text: "@nonexistent_agent hi", from: "you", fromType: "human", home });
+  const res = routeRoom("prose", client, { home });
+  expect(res[0]?.state).toBe("not_found");
+  expect(loadRoom("prose", home).notices?.[0]?.text).toBe("No live agent matched @nonexistent_agent");
+}));

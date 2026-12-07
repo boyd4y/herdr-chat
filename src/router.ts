@@ -167,8 +167,8 @@ function routeRoomLocked(
           continue;
         }
         if (resolved.kind === "not_found") {
-          // Only warn on the latest message so stale offline mentions don't spam notices.
-          if (msg.seq === room.last_seq) {
+          // Only warn on the latest human message; agents often write @mention / @types/node in prose.
+          if (msg.from_type === "human" && msg.seq === room.last_seq) {
             const text = `No live agent matched @${resolved.handle}`;
             if (recordNotice(room, msg.seq, text, nowIso)) dirty = true;
             outcomes.push({ room: roomId, alias: resolved.handle, state: "not_found", seq: msg.seq, reason: text });

@@ -81,6 +81,7 @@ export default class HerdrChat extends View {
     this.draft = "";
     this.attachedFiles = [];
     this.composerHint = null;
+    this.dismissedNoticeKey = null;
     this.daemonOffline = false;
     this.chatHomePath = null;
     this.watchPending = null;
@@ -611,7 +612,16 @@ export default class HerdrChat extends View {
     const members = Object.values(room.members ?? {});
     const signals = activeMemberSignals(room, byTerminal);
     const canSend = (this.draft.trim().length > 0 || this.attachedFiles.length > 0) && !this.busy;
-    const latestNotice = (room.notices ?? []).find(n => n.seq === room.last_seq) ?? null;
+    const lastMsg = this.messages[this.messages.length - 1] ?? null;
+    const rawNotice = (room.notices ?? []).find(n => n.seq === room.last_seq) ?? null;
+    const hideAgentProseNotice = Boolean(
+      rawNotice &&
+      lastMsg?.seq === rawNotice.seq &&
+      lastMsg?.from_type === "agent" &&
+      String(rawNotice.text || "").startsWith("No live agent matched "),
+    );
+    const noticeKey = rawNotice ? `${room.id}:${rawNotice.seq}:${rawNotice.text}` : null;
+    const latestNotice = (!hideAgentProseNotice && noticeKey && noticeKey !== this.dismissedNoticeKey) ? rawNotice : null;
 
     return v_flex().id("chat-stage-root").track_focus(this.handle).size_full().bg(t.background)
       .on_drop((e, cx) => this.attachPaths(e?.paths, cx))
@@ -819,10 +829,13 @@ export default class HerdrChat extends View {
             h_flex().px(12).py(6).rounded(8).bg(t.surface).border_1().border_color(t.border).gap(8).items_center()
               .child(div().size(6).rounded(3).bg(t.working))
               .child(div().flex_1().text_size(11.5).text_color(t.muted).child(this.composerHint || latestNotice.text))
-              .when(Boolean(this.composerHint), row => row.child(
-                div().id("chat-hint-close").px(4).cursor_pointer().text_size(11).text_color(t.dim)
-                  .on_click((_e, cx) => { this.composerHint = null; cx.notify(); }).child("×"),
-              )),
+              .child(div().id("chat-hint-close").px(4).cursor_pointer().text_size(11).text_color(t.dim)
+                .hover(s => s.text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  if (this.composerHint) this.composerHint = null;
+                  else if (noticeKey) this.dismissedNoticeKey = noticeKey;
+                  cx.notify();
+                }).child("×")),
           ))
           .when(this.attachedFiles.length > 0 && !this.mentionHit, el => el.child(
             h_flex().w_full().gap(6).flex_wrap().items_center()
