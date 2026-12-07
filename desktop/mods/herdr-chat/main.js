@@ -42,6 +42,7 @@ export default class HerdrChat extends View {
     this.error = null;
     this.busy = false;
     this.creating = false;
+    this.confirmDelete = null;
     this.mentionHit = null;
     this.chatHomePath = null;
     this.watchPending = null;
@@ -228,6 +229,31 @@ export default class HerdrChat extends View {
     }
   }
 
+  async deleteRoomById(roomId, cx) {
+    if (!roomId || this.busy) return;
+    this.busy = true;
+    this.confirmDelete = null;
+    this.error = null;
+    cx.notify();
+    try {
+      await runChatCli(["room", "delete", roomId, "--json"]);
+      const remaining = this.rooms.filter(r => r.id !== roomId);
+      const nextId = remaining[0]?.id ?? null;
+      if (shared("herdr-chat.room") === roomId) {
+        setShared("herdr-chat.room", nextId);
+        if (!nextId && isChatActive()) {
+          run("layout.select", { stack: STAGE_STACK, child: WORK_CHILD });
+        }
+      }
+      await this.refresh(cx);
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.busy = false;
+      if (!this.closed) cx.notify();
+    }
+  }
+
   renderSidebar(t, cx) {
     // Auto-switch back to work stage whenever user selects a native Space or Agent in the sidebar.
     const currentSpace = spaces().find(s => s.active)?.id ?? null;
@@ -272,20 +298,36 @@ export default class HerdrChat extends View {
         .children(this.rooms.map(room => {
           const selected = showingChat && room.id === activeId;
           const unread = unreadCount(room);
+          const confirming = this.confirmDelete === room.id;
           return h_flex().id(`chat-room-${room.id}`).h(30).px(8).gap(9).rounded(6).items_center().cursor_pointer()
             .bg(selected ? t.selected : t.chrome)
             .hover(s => s.bg(selected ? t.selected : t.hover))
-            .on_click((_e, cx) => this.openRoom(room.id, cx))
+            .on_click((_e, cx) => {
+              if (!confirming) this.openRoom(room.id, cx);
+            })
             .child(div().size(18).flex_none().rounded(5).bg(selected ? t.accent : t.raised)
               .flex().items_center().justify_center().text_size(10.5).font_bold()
               .text_color(selected ? t.background : t.muted).child("#"))
             .child(div().flex_1().min_w(0).truncate().text_size(13)
-              .text_color(selected ? t.foreground : t.foreground).child(room.title || room.id))
-            .when(room.paused, row => row.child(div().text_size(10).text_color(t.blocked).child("paused")))
-            .when(unread > 0 && !selected, row => row.child(
-              div().px(5).h(16).rounded(8).bg(t.accent).flex().items_center()
-                .text_size(10).font_semibold().text_color(t.background).child(String(unread)),
-            ));
+              .text_color(t.foreground).child(room.title || room.id))
+            .when(confirming, row => row
+              .child(div().id(`chat-del-ok-${room.id}`).px(6).py(2).rounded(4).bg(t.blocked).text_size(10).font_semibold().text_color(t.background)
+                .on_click((_e, cx) => { cx.stop_propagation(); cx.spawn(async cx => { await this.deleteRoomById(room.id, cx); }); })
+                .child("Delete"))
+              .child(div().id(`chat-del-no-${room.id}`).px(5).py(2).rounded(4).bg(t.raised).text_size(10).text_color(t.muted)
+                .on_click((_e, cx) => { cx.stop_propagation(); this.confirmDelete = null; cx.notify(); })
+                .child("Cancel")))
+            .when(!confirming, row => row
+              .when(room.paused, r => r.child(div().text_size(10).text_color(t.blocked).child("paused")))
+              .when(unread > 0 && !selected, r => r.child(
+                div().px(5).h(16).rounded(8).bg(t.accent).flex().items_center()
+                  .text_size(10).font_semibold().text_color(t.background).child(String(unread)),
+              ))
+              .child(div().id(`chat-del-${room.id}`).size(20).flex_none().rounded(4).flex().items_center().justify_center()
+                .text_size(12).text_color(t.dim).hover(s => s.bg(t.raised).text_color(t.blocked))
+                .tooltip(`Delete #${room.id}`)
+                .on_click((_e, cx) => { cx.stop_propagation(); this.confirmDelete = room.id; cx.notify(); })
+                .child("×")));
         })));
   }
 
@@ -328,7 +370,16 @@ export default class HerdrChat extends View {
               .child(div().size(7).rounded(4).bg(statusDot(live?.status)))
               .child(div().text_size(11).text_color(t.foreground).child(`@${m.alias}`))
               .when(noReply, el => el.child(div().text_size(10).text_color(t.working).child("· no reply")));
-          }))))
+          }))
+          .when(this.confirmDelete === room.id, row => row
+            .child(Button.new().id("stage-del-ok").px(8).py(3).rounded(6).bg(t.blocked).text_size(11).font_semibold().text_color(t.background)
+              .on_click((_e, cx) => { cx.spawn(async cx => { await this.deleteRoomById(room.id, cx); }); }).child("Confirm delete"))
+            .child(Button.new().id("stage-del-no").px(8).py(3).rounded(6).bg(t.raised).border(1).border_color(t.border).text_size(11).text_color(t.muted)
+              .on_click((_e, cx) => { this.confirmDelete = null; cx.notify(); }).child("Cancel")))
+          .when(this.confirmDelete !== room.id, row => row
+            .child(Button.new().id("stage-del").px(8).py(3).rounded(6).bg(t.raised).border(1).border_color(t.border).text_size(11).text_color(t.muted)
+              .hover(s => s.text_color(t.blocked).border_color(t.blocked))
+              .on_click((_e, cx) => { this.confirmDelete = room.id; cx.notify(); }).child("Delete")))))
       // Paused banner if loop guard tripped
       .when(Boolean(room.paused), el => el.child(
         h_flex().px(18).py(8).gap(10).items_center().justify_between().bg(t.surface).border_b(1).border_color(t.border)

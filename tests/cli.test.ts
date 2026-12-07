@@ -31,6 +31,10 @@ test("CLI room create/ls/post/read/archive works end-to-end with isolated HERDR_
     run("room", "archive", "general", "--json");
     expect(JSON.parse(run("room", "ls", "--json"))).toEqual([]);
     expect(JSON.parse(run("room", "ls", "--all", "--json"))).toHaveLength(1);
+
+    const deleted = JSON.parse(run("room", "rm", "general", "--json"));
+    expect(deleted).toEqual({ id: "general", deleted: true });
+    expect(JSON.parse(run("room", "ls", "--all", "--json"))).toEqual([]);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

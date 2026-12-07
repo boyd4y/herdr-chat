@@ -4,9 +4,9 @@ import { daemonStatus, serveDaemon, startDaemon, stopDaemon, wakeDaemon } from "
 import { discoverLiveAgents, resolveMention } from "./discovery.ts";
 import { realHcClient } from "./hc.ts";
 import { chatHome, daemonLogPath } from "./paths.ts";
-import { routeRoom, syncRoomDoc, syncRoomsIndexDoc } from "./router.ts";
+import { deleteRoomDoc, routeRoom, syncRoomDoc, syncRoomsIndexDoc } from "./router.ts";
 import {
-  appendMessage, ChatError, createRoom, joinRoomMember, leaveRoomMember, listRooms,
+  appendMessage, ChatError, createRoom, deleteRoom, joinRoomMember, leaveRoomMember, listRooms,
   loadRoom, markHumanRead, readMessages, resumeRoom, setRoomArchived,
 } from "./store.ts";
 import { runChatTui } from "./tui.ts";
@@ -14,7 +14,7 @@ import { runChatTui } from "./tui.ts";
 const USAGE = `herdr-chat · Zero-registration group chat for live Herdr Core agents
 
 Usage:
-  herdr-chat room <create|ls|show|join|leave|archive|unarchive|resume> [...]
+  herdr-chat room <create|ls|show|join|leave|archive|unarchive|resume|delete> [...]
   herdr-chat post <room> <message> [--from NAME] [--json]
   herdr-chat read <room> [--since SEQ] [--limit N] [--mark-read] [--json]
   herdr-chat agents [--json]
@@ -74,7 +74,8 @@ async function cmdRoom(args: string[]): Promise<number> {
       "  herdr-chat room leave <id> <terminal|alias> [--json]\n" +
       "  herdr-chat room archive <id> [--json]\n" +
       "  herdr-chat room unarchive <id> [--json]\n" +
-      "  herdr-chat room resume <id> [--json]\n",
+      "  herdr-chat room resume <id> [--json]\n" +
+      "  herdr-chat room delete <id> [--json]   (alias: rm)\n",
     );
     return 0;
   }
@@ -167,6 +168,18 @@ async function cmdRoom(args: string[]): Promise<number> {
       const updated = resumeRoom(id, home);
       await wakeDaemon(home);
       return printOut(p, updated, `Resumed #${id} (hop count reset to 0)`);
+    }
+    case "delete":
+    case "rm": {
+      const p = parseArgs(rest, []);
+      const id = p.pos[0];
+      if (!id) throw new ChatError("Usage: herdr-chat room delete <id>");
+      const removed = deleteRoom(id, home);
+      const hc = realHcClient();
+      deleteRoomDoc(removed.id, hc);
+      syncRoomsIndexDoc(hc, home);
+      await wakeDaemon(home);
+      return printOut(p, removed, `Deleted room #${removed.id}`);
     }
     default:
       throw new ChatError(`Unknown room subcommand "${sub}"`);

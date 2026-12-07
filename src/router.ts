@@ -63,6 +63,18 @@ export function syncRoomDoc(room: RoomRecord, hc: HcClient, home = chatHome()): 
   }
 }
 
+export function deleteRoomDoc(roomId: string, hc: HcClient): void {
+  try {
+    const name = `herdr-chat.room.${roomId}`;
+    const existing = hc.getDoc(name);
+    if (existing.value !== null) {
+      hc.setDoc(name, existing.version, null);
+    }
+  } catch {
+    // Best-effort Core doc cleanup.
+  }
+}
+
 export function syncRoomsIndexDoc(hc: HcClient, home = chatHome()): void {
   try {
     const rooms = listRooms({ includeArchived: false, home }).map(room => {

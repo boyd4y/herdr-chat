@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  appendMessage, createRoom, joinRoomMember, leaveRoomMember, listRooms, loadRoom,
+  appendMessage, createRoom, deleteRoom, joinRoomMember, leaveRoomMember, listRooms, loadRoom,
   markHumanRead, parseMentions, readMessages, resumeRoom, setRoomArchived,
 } from "../src/store.ts";
 
@@ -45,6 +45,10 @@ test("room CRUD, message appending, unread tracking, and archive lifecycle", () 
   setRoomArchived("ccremote-site", true, home);
   expect(listRooms({ home })).toHaveLength(0);
   expect(listRooms({ includeArchived: true, home })).toHaveLength(1);
+
+  expect(deleteRoom("ccremote-site", home)).toEqual({ id: "ccremote-site", deleted: true });
+  expect(listRooms({ includeArchived: true, home })).toHaveLength(0);
+  expect(() => loadRoom("ccremote-site", home)).toThrow(/not found/);
 }));
 
 test("consecutive agent-to-agent @mentions trip hop limit and human message resets it", () => withTempHome(home => {

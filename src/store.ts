@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { atomicWrite, chatHome, roomDir, roomMessagesPath, roomMetaPath, roomsDir, withRoomLock } from "./paths.ts";
 import type { ChatMessage, RoomMemberState, RoomRecord, SenderType } from "./types.ts";
 
@@ -119,6 +119,15 @@ export function setRoomArchived(roomId: string, archived: boolean, home = chatHo
     room.updated_at = now.toISOString();
     saveRoom(room, home);
     return room;
+  }, home);
+}
+
+export function deleteRoom(roomId: string, home = chatHome()): { id: string; deleted: true } {
+  const id = assertRoomId(roomId);
+  return withRoomLock(id, () => {
+    loadRoom(id, home);
+    rmSync(roomDir(id, home), { recursive: true, force: true });
+    return { id, deleted: true };
   }, home);
 }
 
