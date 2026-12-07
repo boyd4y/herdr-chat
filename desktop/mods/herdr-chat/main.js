@@ -38,6 +38,7 @@ export default class HerdrChat extends View {
     this.rooms = [];
     this.messages = [];
     this.activeRoom = null;
+    this.loadingRoomId = null;
     this.error = null;
     this.busy = false;
     this.creating = false;
@@ -48,8 +49,10 @@ export default class HerdrChat extends View {
     this.lastFocusedTerminal = focused()?.terminal ?? null;
 
     if (this.sidebarMode) {
-      this.newRoomInput = InputState.new({ placeholder: "room-name (e.g. ccremote-site)" });
-      this.newRoomInput.on("submit", (_e, cx) => { void this.submitNewRoom(cx); });
+      this.newRoomInput = InputState.new({ placeholder: "room-name (Enter)" });
+      this.newRoomInput.on("submit", (_e, cx) => {
+        cx.spawn(async cx => { await this.submitNewRoom(cx); });
+      });
     } else {
       this.scroll = ScrollHandle.new();
       this.composer = TextareaState.new({ placeholder: "Message #room — type @ to mention any live agent (Enter to send)", rows: 2 });
@@ -60,7 +63,9 @@ export default class HerdrChat extends View {
         this.mentionHit = mentionQueryAtCursor(this.composer.value(), sel.end);
         cx.notify();
       });
-      this.composer.on("submit", (_e, cx) => { void this.sendMessage(cx); });
+      this.composer.on("submit", (_e, cx) => {
+        cx.spawn(async cx => { await this.sendMessage(cx); });
+      });
     }
 
     if (!checking()) {
@@ -86,7 +91,7 @@ export default class HerdrChat extends View {
       if (this.chatHomePath && !this.closed) this.startWatch(cx);
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err);
-      cx.notify();
+      if (!this.closed) cx.notify();
     }
   }
 
@@ -117,14 +122,17 @@ export default class HerdrChat extends View {
         : (this.rooms[0]?.id ?? null);
       if (currentId && currentId !== selected) setShared("herdr-chat.room", currentId);
       if (!this.sidebarMode && currentId) {
+        this.loadingRoomId = currentId;
         const readArgs = ["read", currentId, "--limit", "80", "--json", ...(isChatActive() ? ["--mark-read"] : [])];
         const data = JSON.parse(await runChatCli(readArgs));
         this.activeRoom = data.room;
         this.messages = data.messages ?? [];
+        this.loadingRoomId = null;
       } else {
         this.activeRoom = this.rooms.find(r => r.id === currentId) ?? null;
       }
     } catch (err) {
+      this.loadingRoomId = null;
       this.error = err instanceof Error ? err.message : String(err);
     }
     if (!this.closed) cx.notify();
@@ -133,7 +141,8 @@ export default class HerdrChat extends View {
   openRoom(roomId, cx) {
     setShared("herdr-chat.room", roomId);
     run("layout.select", { stack: STAGE_STACK, child: CHAT_CHILD });
-    void this.refresh(cx);
+    cx.notify();
+    cx.spawn(async cx => { await this.refresh(cx); });
   }
 
   jumpToAgent(handleOrTerminal) {
@@ -152,15 +161,26 @@ export default class HerdrChat extends View {
 
   async submitNewRoom(cx) {
     const name = (this.newRoomInput?.value() ?? "").trim().toLowerCase();
-    if (!name) return;
+    if (!name || this.busy) return;
+    this.busy = true;
+    this.error = null;
+    cx.notify();
     try {
-      await runChatCli(["room", "create", name, "--json"]);
+      const exists = this.rooms.some(r => r.id === name);
+      if (!exists) {
+        await runChatCli(["room", "create", name, "--json"]);
+      }
       this.newRoomInput.set_value("");
       this.creating = false;
-      this.openRoom(name, cx);
+      setShared("herdr-chat.room", name);
+      run("layout.select", { stack: STAGE_STACK, child: CHAT_CHILD });
+      await this.refresh(cx);
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err);
-      cx.notify();
+      if (!this.closed) cx.notify();
+    } finally {
+      this.busy = false;
+      if (!this.closed) cx.notify();
     }
   }
 
@@ -182,6 +202,7 @@ export default class HerdrChat extends View {
     if (!roomId || !text || this.busy) return;
     this.busy = true;
     this.mentionHit = null;
+    this.error = null;
     cx.notify();
     try {
       await runChatCli(["post", roomId, text, "--human", "--json"]);
@@ -203,7 +224,7 @@ export default class HerdrChat extends View {
       await this.refresh(cx);
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err);
-      cx.notify();
+      if (!this.closed) cx.notify();
     }
   }
 
@@ -220,49 +241,59 @@ export default class HerdrChat extends View {
     const activeId = shared("herdr-chat.room");
     const showingChat = isChatActive();
 
-    return v_flex().w_full().py(6).px(6).gap(3)
-      .child(h_flex().px(6).py(2).items_center().justify_between()
+    return v_flex().size_full().py(6).px(6).gap(3)
+      .child(h_flex().px(6).py(2).items_center().justify_between().flex_none()
         .child(div().text_size(10).font_semibold().text_color(t.dim).child("ROOMS"))
-        .child(div().id("chat-new-toggle").px(5).py(1).rounded(4).text_size(10.5).text_color(t.muted)
+        .child(div().id("chat-new-toggle").px(6).py(1).rounded(4).text_size(11).text_color(t.muted).cursor_pointer()
           .hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => {
             this.creating = !this.creating;
+            this.error = null;
             if (this.creating) this.newRoomInput?.focus();
             cx.notify();
           })
           .child(this.creating ? "×" : "+")))
       .when(this.creating, el => el.child(
-        div().px(4).py(2).child(
-          Input.new(this.newRoomInput).w_full().px(8).py(4).rounded(6).bg(t.surface).border(1).border_color(t.border).text_size(11.5),
-        ),
+        h_flex().px(4).py(2).gap(4).items_center().flex_none()
+          .child(Input.new(this.newRoomInput).flex_1().min_w(0).h(26).px(8).rounded(6)
+            .bg(t.surface).border(1).border_color(t.accent).text_size(11.5).text_color(t.foreground))
+          .child(Button.new().id("chat-new-submit").h(26).px(8).rounded(6).bg(t.accent)
+            .text_size(11).font_semibold().text_color(t.background)
+            .on_click((_e, cx) => { cx.spawn(async cx => { await this.submitNewRoom(cx); }); })
+            .child("Add")),
       ))
-      .when(!this.rooms.length && !this.creating, el => el.child(
-        div().px(8).py(4).text_size(11).text_color(t.dim).child("No rooms yet (+ to create)"),
+      .when(Boolean(this.error), el => el.child(
+        div().px(8).py(2).text_size(10.5).text_color(t.blocked).child(this.error),
       ))
-      .children(this.rooms.map(room => {
-        const selected = showingChat && room.id === activeId;
-        const unread = unreadCount(room);
-        return h_flex().id(`chat-room-${room.id}`).px(8).py(5).gap(7).rounded(6).items_center()
-          .bg(selected ? t.selected : t.chrome)
-          .hover(s => s.bg(selected ? t.selected : t.hover))
-          .on_click((_e, cx) => this.openRoom(room.id, cx))
-          .child(div().size(18).flex_none().rounded(5).bg(selected ? t.accent : t.raised)
-            .flex().items_center().justify_center().text_size(10.5).font_semibold()
-            .text_color(selected ? t.background : t.muted).child("#"))
-          .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium()
-            .text_color(selected ? t.foreground : t.muted).child(room.title || room.id))
-          .when(room.paused, row => row.child(div().text_size(9.5).text_color(t.blocked).child("paused")))
-          .when(unread > 0 && !selected, row => row.child(
-            div().px(5).h(16).rounded(8).bg(t.accent).flex().items_center()
-              .text_size(9.5).font_semibold().text_color(t.background).child(String(unread)),
-          ));
-      }));
+      .child(v_flex().flex_1().min_h(0).overflow_y_scroll().gap(2)
+        .when(!this.rooms.length && !this.creating, el => el.child(
+          div().px(8).py(4).text_size(11).text_color(t.dim).child("No rooms yet (+ to create)"),
+        ))
+        .children(this.rooms.map(room => {
+          const selected = showingChat && room.id === activeId;
+          const unread = unreadCount(room);
+          return h_flex().id(`chat-room-${room.id}`).px(8).py(5).gap(7).rounded(6).items_center().cursor_pointer()
+            .bg(selected ? t.selected : t.chrome)
+            .hover(s => s.bg(selected ? t.selected : t.hover))
+            .on_click((_e, cx) => this.openRoom(room.id, cx))
+            .child(div().size(18).flex_none().rounded(5).bg(selected ? t.accent : t.raised)
+              .flex().items_center().justify_center().text_size(10.5).font_semibold()
+              .text_color(selected ? t.background : t.muted).child("#"))
+            .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium()
+              .text_color(selected ? t.foreground : t.muted).child(room.title || room.id))
+            .when(room.paused, row => row.child(div().text_size(9.5).text_color(t.blocked).child("paused")))
+            .when(unread > 0 && !selected, row => row.child(
+              div().px(5).h(16).rounded(8).bg(t.accent).flex().items_center()
+                .text_size(9.5).font_semibold().text_color(t.background).child(String(unread)),
+            ));
+        })));
   }
 
   renderStage(t, cx) {
     const selectedId = shared("herdr-chat.room");
-    if (selectedId && this.activeRoom?.id !== selectedId && !this.busy) {
-      void this.refresh(cx);
+    if (typeof selectedId === "string" && selectedId && this.activeRoom?.id !== selectedId && this.loadingRoomId !== selectedId && !this.busy) {
+      this.loadingRoomId = selectedId;
+      cx.spawn(async cx => { await this.refresh(cx); });
     }
     const agents = liveAgentsFromTerminals(terminals());
     const byTerminal = new Map(agents.map(a => [a.terminal, a]));
@@ -292,7 +323,7 @@ export default class HerdrChat extends View {
             const live = byTerminal.get(m.terminal);
             const noReply = memberNoReplyHint(m, live);
             return h_flex().id(`chip-${m.terminal}`).px(8).py(3).gap(5).rounded(99).bg(t.raised).border(1).border_color(t.border)
-              .items_center().hover(s => s.border_color(t.accent))
+              .items_center().cursor_pointer().hover(s => s.border_color(t.accent))
               .on_click(() => this.jumpToAgent(m.terminal))
               .child(div().size(7).rounded(4).bg(statusDot(live?.status)))
               .child(div().text_size(11).text_color(t.foreground).child(`@${m.alias}`))
@@ -303,7 +334,9 @@ export default class HerdrChat extends View {
         h_flex().px(18).py(8).gap(10).items_center().justify_between().bg(t.surface).border_b(1).border_color(t.border)
           .child(div().text_size(12).text_color(t.blocked).child(room.pause_reason || "Paused by hop limit"))
           .child(Button.new().id("chat-resume").px(10).py(4).rounded(6).bg(t.raised).border(1).border_color(t.border)
-            .text_size(11.5).text_color(t.foreground).on_click((_e, cx) => { void this.resumePaused(cx); }).child("Resume")),
+            .text_size(11.5).text_color(t.foreground)
+            .on_click((_e, cx) => { cx.spawn(async cx => { await this.resumePaused(cx); }); })
+            .child("Resume")),
       ))
       // Error / notice banner
       .when(Boolean(this.error), el => el.child(
@@ -313,7 +346,7 @@ export default class HerdrChat extends View {
       .child(v_flex().id("chat-messages").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.scroll).px(22).py(16).gap(14)
         .when(!this.messages.length, el => el.child(
           div().py(24).text_size(12.5).text_color(t.dim)
-            .child("No messages yet. Type @ to mention any live Herdr agent (e.g. @cc, @site, @grok)."),
+            .child("No messages yet. Type @ to mention any live Herdr agent (e.g. @cc-codex, @site, @grok)."),
         ))
         .children(this.messages.map(msg => {
           const isHuman = msg.from_type === "human";
@@ -328,7 +361,7 @@ export default class HerdrChat extends View {
               .child(h_flex().gap(8).items_baseline()
                 .child(div().id(`sender-${msg.seq}`).text_size(12.5).font_semibold()
                   .text_color(isHuman ? t.foreground : t.accent)
-                  .when(Boolean(msg.from_terminal), el => el.on_click(() => this.jumpToAgent(msg.from_terminal)))
+                  .when(Boolean(msg.from_terminal), el => el.cursor_pointer().on_click(() => this.jumpToAgent(msg.from_terminal)))
                   .child(senderLabel))
                 .when(Boolean(msg.from_terminal), el => el.child(
                   div().text_size(10).text_color(t.dim).child(msg.from_terminal),
@@ -345,7 +378,7 @@ export default class HerdrChat extends View {
         v_flex().mx(18).mb(6).p(6).gap(2).rounded(8).bg(t.surface).border(1).border_color(t.border)
           .child(div().px(6).py(2).text_size(9.5).font_semibold().text_color(t.dim).child("LIVE AGENTS (@mention)"))
           .children(candidates.map(agent =>
-            h_flex().id(`ac-${agent.terminal}`).px(8).py(5).gap(8).rounded(6).items_center()
+            h_flex().id(`ac-${agent.terminal}`).px(8).py(5).gap(8).rounded(6).items_center().cursor_pointer()
               .hover(s => s.bg(t.hover))
               .on_click((_e, cx) => this.insertMention(agent, cx))
               .child(div().size(7).rounded(4).bg(statusDot(agent.status)))
@@ -355,12 +388,13 @@ export default class HerdrChat extends View {
       ))
       // Composer with native Textarea + InlineToken
       .child(v_flex().px(18).py(12).gap(6).border_t(1).border_color(t.border).bg(t.surface)
-        .child(Textarea.new(this.composer).w_full().px(10).py(8).rounded(8).bg(t.background).border(1).border_color(t.border).text_size(12.5)
+        .child(Textarea.new(this.composer).w_full().min_h(44).px(10).py(8).rounded(8)
+          .bg(t.background).border(1).border_color(t.border).text_size(12.5).text_color(t.foreground)
           .token(ctx => div().px(6).py(1).rounded(4).bg(t.selected).text_size(12).font_semibold().text_color(t.accent).child(ctx.token.label || ctx.token.text)))
         .child(h_flex().items_center().justify_between()
           .child(div().text_size(10.5).text_color(t.dim).child("Only explicit @mentions wake agents · Enter to send"))
           .child(Button.new().id("chat-send").px(12).py(4).rounded(6).bg(t.accent).text_size(11.5).font_semibold().text_color(t.background)
-            .on_click((_e, cx) => { void this.sendMessage(cx); })
+            .on_click((_e, cx) => { cx.spawn(async cx => { await this.sendMessage(cx); }); })
             .child(this.busy ? "Sending…" : "Send ↵"))));
   }
 
