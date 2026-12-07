@@ -1,0 +1,71 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  appendMessage, createRoom, joinRoomMember, leaveRoomMember, listRooms, loadRoom,
+  markHumanRead, parseMentions, readMessages, resumeRoom, setRoomArchived,
+} from "../src/store.ts";
+
+function withTempHome(run: (home: string) => void) {
+  const home = mkdtempSync(join(tmpdir(), "herdr-chat-store-"));
+  try { run(home); } finally { rmSync(home, { recursive: true, force: true }); }
+}
+
+test("parseMentions extracts explicit @handles and ignores email addresses", () => {
+  expect(parseMentions("hi @cc and @site, check user@example.com and @mac-mini/t4! @cc again.")).toEqual([
+    "cc", "site", "mac-mini/t4",
+  ]);
+  expect(parseMentions("中文前面@grok帮看下，还有@site。")).toEqual(["grok", "site"]);
+  expect(parseMentions("no mentions here, email a.b@corp.io")).toEqual([]);
+});
+
+test("room CRUD, message appending, unread tracking, and archive lifecycle", () => withTempHome(home => {
+  const created = createRoom("ccremote-site", { title: "Release Sync", home });
+  expect(created.id).toBe("ccremote-site");
+  expect(created.max_hops).toBe(6);
+
+  const m1 = appendMessage("ccremote-site", { text: "@cc @site align URL", from: "you", fromType: "human", home });
+  expect(m1.message.seq).toBe(1);
+  expect(m1.message.mentions).toEqual(["cc", "site"]);
+  expect(m1.room.human_read_seq).toBe(1);
+
+  const m2 = appendMessage("ccremote-site", { text: "Done on /download", from: "site", fromType: "agent", fromTerminal: "t-site", home });
+  expect(m2.message.seq).toBe(2);
+  expect(loadRoom("ccremote-site", home).human_read_seq).toBe(1);
+  expect(markHumanRead("ccremote-site", undefined, home).human_read_seq).toBe(2);
+
+  expect(readMessages("ccremote-site", { since: 1, home }).map(m => m.seq)).toEqual([2]);
+
+  joinRoomMember("ccremote-site", "t-cc", "cc", { home });
+  expect(loadRoom("ccremote-site", home).members["t-cc"]?.alias).toBe("cc");
+  leaveRoomMember("ccremote-site", "cc", home);
+  expect(loadRoom("ccremote-site", home).members["t-cc"]).toBeUndefined();
+
+  setRoomArchived("ccremote-site", true, home);
+  expect(listRooms({ home })).toHaveLength(0);
+  expect(listRooms({ includeArchived: true, home })).toHaveLength(1);
+}));
+
+test("consecutive agent-to-agent @mentions trip hop limit and human message resets it", () => withTempHome(home => {
+  createRoom("loop-test", { maxHops: 2, home });
+  appendMessage("loop-test", { text: "@a start", from: "you", fromType: "human", home });
+  expect(loadRoom("loop-test", home).hop_count).toBe(0);
+
+  appendMessage("loop-test", { text: "@b hop 1", from: "a", fromType: "agent", fromTerminal: "t-a", home });
+  expect(loadRoom("loop-test", home).paused).toBe(false);
+
+  appendMessage("loop-test", { text: "@a hop 2", from: "b", fromType: "agent", fromTerminal: "t-b", home });
+  expect(loadRoom("loop-test", home).paused).toBe(false);
+
+  // 3rd consecutive agent mention exceeds maxHops=2 -> pauses room!
+  appendMessage("loop-test", { text: "@b hop 3", from: "a", fromType: "agent", fromTerminal: "t-a", home });
+  const paused = loadRoom("loop-test", home);
+  expect(paused.paused).toBe(true);
+  expect(paused.pause_reason).toContain("2 consecutive agent hops");
+
+  // Human message or resumeRoom clears pause & resets hop_count
+  resumeRoom("loop-test", home);
+  expect(loadRoom("loop-test", home).paused).toBe(false);
+  expect(loadRoom("loop-test", home).hop_count).toBe(0);
+}));

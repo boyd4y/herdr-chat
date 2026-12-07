@@ -1,0 +1,79 @@
+{
+  "id": "root",
+  "type": "row",
+  "titlebar": "none",
+  "traffic_lights": [12, 16],
+  "background": "canvas",
+  "divider": { "width": 1, "color": "border" },
+  "children": [
+    {
+      "id": "sidebar",
+      "type": "column",
+      "size": { "px": 268 },
+      "min": 76,
+      "max": 480,
+      "background": "chrome",
+      "children": [
+        { "id": "brand", "type": "block", "content": { "mod": "workspace-chrome" }, "size": { "px": 46 }, "window_drag": true },
+        { "id": "chat-rooms", "type": "block", "content": { "mod": "herdr-chat", "props": { "sidebar": true } }, "size": { "px": 150 } },
+        { "id": "spaces", "type": "block", "content": { "mod": "spaces" }, "size": { "weight": 1 } },
+        { "id": "agents", "type": "block", "content": { "mod": "herdr-team-agents", "props": { "defaultSort": "grouped" } }, "size": { "weight": 1 } },
+        { "id": "sidebar-footer", "type": "block", "content": { "mod": "workspace-chrome", "props": { "footer": true } }, "size": { "px": 69 } }
+      ]
+    },
+    {
+      "id": "stage",
+      "type": "stack",
+      "active": "work-stage",
+      "children": [
+        {
+          "id": "work-stage",
+          "type": "column",
+          "children": [
+            {
+              "id": "tab-bar",
+              "type": "row",
+              "size": { "px": 42 },
+              "children": [
+                { "id": "tabs", "type": "block", "content": { "mod": "tabs" }, "window_drag": true, "size": { "weight": 1 } },
+                { "id": "team-tab", "type": "block", "content": { "mod": "herdr-team", "props": { "tab": true } }, "size": { "px": 78 }, "window_drag": true }
+              ]
+            },
+            {
+              "id": "work-body",
+              "type": "row",
+              "padding": 8,
+              "gap": 8,
+              "children": [
+                {
+                  "id": "main",
+                  "type": "block",
+                  "size": { "weight": 3 },
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "gap": 8,
+                      "radius": 10,
+                      "background": "background",
+                      "lone": true,
+                      "border": { "width": 1, "color": "border" },
+                      "focus": { "width": 1, "color": "accent" },
+                      "header": { "content": { "mod": "pane" }, "height": 30, "position": "top", "reveal": "always" }
+                    }
+                  }
+                },
+                { "id": "team-console", "type": "block", "content": { "mod": "herdr-team", "props": {} }, "size": { "px": 520 }, "min": 360, "max": 1000 }
+              ]
+            },
+            { "id": "status", "type": "block", "content": { "mod": "workspace-status" }, "size": { "px": 28 } }
+          ]
+        },
+        {
+          "id": "chat-stage",
+          "type": "block",
+          "content": { "mod": "herdr-chat", "props": {} }
+        }
+      ]
+    }
+  ]
+}

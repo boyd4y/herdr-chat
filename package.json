@@ -1,0 +1,29 @@
+{
+  "name": "herdr-chat",
+  "version": "0.1.0",
+  "description": "Zero-registration cross-project group chat for live Herdr Core agents (Desktop GPUI virtual space + Mobile TUI + Core doc sync).",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "herdr-chat": "./src/cli.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test:cli": "bun test tests/*.test.ts",
+    "test:model": "node --test tests/*.test.js",
+    "test": "bun run typecheck && bun run test:cli && bun run test:model",
+    "check": "herdr-app check desktop/mods/herdr-chat",
+    "install:cli": "node bin/install-cli.mjs",
+    "install:desktop": "node bin/install-desktop.mjs"
+  },
+  "dependencies": {
+    "@opentui/core": "0.6.6"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "bun": ">=1.3.14"
+  }
+}
