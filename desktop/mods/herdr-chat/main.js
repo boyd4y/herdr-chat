@@ -1,15 +1,26 @@
 // Scheme A dual-mode GPUI mod for herdr-chat:
-// - props.sidebar === true: Virtual Spaces (ROOMS) section in the left sidebar.
-// - default: Full-stage Group Chat canvas (zero redundant agent rail).
+// - props.sidebar === true: Native-styled Virtual Spaces ("Rooms") section in the left sidebar.
+// - default: Refined, keyboard-first full-stage Group Chat canvas.
 
-import { View, div, svg } from "gpui-kit";
-import { Button, Input, InputState, ScrollHandle, TextView, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
+import { View, div, image, svg } from "gpui-kit";
+import { Button, Input, InputState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import { checking, exec, focused, layout, props, run, setShared, shared, spaces, terminals, theme, watchFolder } from "herdr";
-import { chatArgv, formatMessageMarkdown, liveAgentsFromTerminals, memberNoReplyHint, mentionQueryAtCursor, unreadCount } from "./model.js";
+import {
+  chatArgv, filterMentionCandidates, formatMessageMarkdown, liveAgentsFromTerminals,
+  memberNoReplyHint, mentionQueryAtCursor, stepIndex, unreadCount,
+} from "./model.js";
 
 const STAGE_STACK = "stage";
 const CHAT_CHILD = "chat-stage";
 const WORK_CHILD = "work-stage";
+const ICON = name => `mods/workspace-chrome/${name}.svg`;
+const ROOM_PALETTE = ["#5b8def", "#3fae6a", "#8b7cf6", "#22a99a", "#e3814f", "#d9649a"];
+
+function roomTint(id) {
+  let hash = 0;
+  for (const ch of String(id || "")) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  return ROOM_PALETTE[hash % ROOM_PALETTE.length];
+}
 
 function findNode(node, id) {
   if (node?.id === id) return node;
@@ -31,10 +42,18 @@ async function runChatCli(args) {
   return res.stdout;
 }
 
+function sameGroup(prev, cur) {
+  if (!prev || !cur) return false;
+  if (prev.from !== cur.from || prev.from_type !== cur.from_type) return false;
+  const a = Date.parse(prev.time), b = Date.parse(cur.time);
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(b - a) < 3 * 60 * 1000;
+}
+
 export default class HerdrChat extends View {
   init(_props, cx) {
     this.closed = false;
     this.sidebarMode = Boolean(props()?.sidebar);
+    this.handle = cx.focus_handle();
     this.rooms = [];
     this.messages = [];
     this.activeRoom = null;
@@ -44,27 +63,43 @@ export default class HerdrChat extends View {
     this.creating = false;
     this.confirmDelete = null;
     this.mentionHit = null;
+    this.mentionIndex = 0;
+    this.composerFocused = false;
+    this.draft = "";
     this.chatHomePath = null;
     this.watchPending = null;
     this.lastSpaceId = spaces().find(s => s.active)?.id ?? null;
     this.lastFocusedTerminal = focused()?.terminal ?? null;
 
     if (this.sidebarMode) {
-      this.newRoomInput = InputState.new({ placeholder: "room-name (Enter)" });
+      this.newRoomInput = InputState.new({ placeholder: "room-name…" });
       this.newRoomInput.on("submit", (_e, cx) => {
         cx.spawn(async cx => { await this.submitNewRoom(cx); });
       });
     } else {
       this.scroll = ScrollHandle.new();
-      this.composer = TextareaState.new({ placeholder: "Message #room — type @ to mention any live agent (Enter to send)", rows: 2 });
-      this.composer.set_auto_grow(1, 6);
-      this.composer.set_soft_wrap(true);
+      this.composer = InputState.new({ placeholder: "Message room… type @ to pick a live agent (↑↓ navigate, ↵ select/send)" });
       this.composer.on("change", (_e, cx) => {
+        this.draft = this.composer.value();
         const sel = this.composer.selected_range();
-        this.mentionHit = mentionQueryAtCursor(this.composer.value(), sel.end);
+        const nextHit = mentionQueryAtCursor(this.draft, sel.end);
+        if (!nextHit || nextHit.query !== this.mentionHit?.query) {
+          this.mentionIndex = 0;
+        }
+        this.mentionHit = nextHit;
         cx.notify();
       });
+      this.composer.on("focus", (_e, cx) => { this.composerFocused = true; cx.notify(); });
+      this.composer.on("blur", (_e, cx) => { this.composerFocused = false; cx.notify(); });
       this.composer.on("submit", (_e, cx) => {
+        const candidates = this.currentCandidates();
+        if (this.mentionHit && candidates.length > 0) {
+          const picked = candidates[Math.min(this.mentionIndex, candidates.length - 1)];
+          if (picked) {
+            this.insertMention(picked, cx);
+            return;
+          }
+        }
         cx.spawn(async cx => { await this.sendMessage(cx); });
       });
     }
@@ -82,6 +117,11 @@ export default class HerdrChat extends View {
     this.composer?.release?.();
     this.newRoomInput?.release?.();
     this.scroll?.release?.();
+  }
+
+  currentCandidates() {
+    if (!this.mentionHit) return [];
+    return filterMentionCandidates(liveAgentsFromTerminals(terminals()), this.mentionHit.query, 8);
   }
 
   async bootstrap(cx) {
@@ -123,12 +163,20 @@ export default class HerdrChat extends View {
         : (this.rooms[0]?.id ?? null);
       if (currentId && currentId !== selected) setShared("herdr-chat.room", currentId);
       if (!this.sidebarMode && currentId) {
+        const prevRoomId = this.activeRoom?.id ?? null;
         this.loadingRoomId = currentId;
         const readArgs = ["read", currentId, "--limit", "80", "--json", ...(isChatActive() ? ["--mark-read"] : [])];
         const data = JSON.parse(await runChatCli(readArgs));
         this.activeRoom = data.room;
+        const prevCount = this.messages.length;
         this.messages = data.messages ?? [];
         this.loadingRoomId = null;
+        if (this.messages.length > prevCount && this.messages.length > 0) {
+          this.scroll?.scroll_to_item(this.messages.length - 1);
+        }
+        if (prevRoomId !== currentId && isChatActive()) {
+          this.composer?.focus();
+        }
       } else {
         this.activeRoom = this.rooms.find(r => r.id === currentId) ?? null;
       }
@@ -167,8 +215,7 @@ export default class HerdrChat extends View {
     this.error = null;
     cx.notify();
     try {
-      const exists = this.rooms.some(r => r.id === name);
-      if (!exists) {
+      if (!this.rooms.some(r => r.id === name)) {
         await runChatCli(["room", "create", name, "--json"]);
       }
       this.newRoomInput.set_value("");
@@ -178,7 +225,6 @@ export default class HerdrChat extends View {
       await this.refresh(cx);
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err);
-      if (!this.closed) cx.notify();
     } finally {
       this.busy = false;
       if (!this.closed) cx.notify();
@@ -186,13 +232,32 @@ export default class HerdrChat extends View {
   }
 
   insertMention(agent, cx) {
-    if (!this.composer || !this.mentionHit) return;
-    this.composer.replace_range_with_token(this.mentionHit.range, {
-      id: agent.terminal,
-      text: `@${agent.handle} `,
-      label: `@${agent.handle}`,
-    });
+    if (!this.composer) return;
+    const token = { id: agent.terminal, text: `@${agent.handle} `, label: `@${agent.handle}` };
+    if (this.mentionHit) {
+      this.composer.replace_range_with_token(this.mentionHit.range, token);
+    } else {
+      const current = this.composer.value();
+      const needsSpace = current.length > 0 && !/\s$/.test(current);
+      if (needsSpace) this.composer.replace(" ");
+      this.composer.replace_with_token(token);
+    }
+    this.draft = this.composer.value();
     this.mentionHit = null;
+    this.mentionIndex = 0;
+    this.composer.focus();
+    cx.notify();
+  }
+
+  triggerAtPicker(cx) {
+    if (!this.composer) return;
+    const current = this.composer.value();
+    const prefix = current.length > 0 && !/\s$/.test(current) ? " @" : "@";
+    this.composer.replace(prefix);
+    this.draft = this.composer.value();
+    const sel = this.composer.selected_range();
+    this.mentionHit = mentionQueryAtCursor(this.draft, sel.end);
+    this.mentionIndex = 0;
     this.composer.focus();
     cx.notify();
   }
@@ -203,12 +268,15 @@ export default class HerdrChat extends View {
     if (!roomId || !text || this.busy) return;
     this.busy = true;
     this.mentionHit = null;
+    this.mentionIndex = 0;
     this.error = null;
     cx.notify();
     try {
       await runChatCli(["post", roomId, text, "--human", "--json"]);
       this.composer.set_value("");
+      this.draft = "";
       await this.refresh(cx);
+      this.composer.focus();
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err);
     } finally {
@@ -254,6 +322,24 @@ export default class HerdrChat extends View {
     }
   }
 
+  agentIcon(agent, t, size = 15) {
+    const p = agent?.program;
+    if (p?.icon) {
+      return p.tint
+        ? svg(p.icon).size(size).flex_none().text_color(t.foreground)
+        : image(p.icon).size(size).flex_none();
+    }
+    return div().size(size).flex_none().rounded(4).bg(t.raised)
+      .flex().items_center().justify_center().text_size(9.5).font_bold().text_color(t.accent)
+      .child(String(agent?.handle || "?").slice(0, 1).toUpperCase());
+  }
+
+  statusGlyph(status, t) {
+    if (status === "working") return svg(ICON("spinner")).size(11).flex_none().text_color(t.working).spin(900);
+    const color = status === "blocked" ? t.blocked : status === "idle" || status === "done" ? t.done : t.dim;
+    return div().size(7).flex_none().rounded(4).bg(color);
+  }
+
   renderSidebar(t, cx) {
     // Auto-switch back to work stage whenever user selects a native Space or Agent in the sidebar.
     const currentSpace = spaces().find(s => s.active)?.id ?? null;
@@ -267,24 +353,34 @@ export default class HerdrChat extends View {
     const activeId = shared("herdr-chat.room");
     const showingChat = isChatActive();
 
-    return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
+    return v_flex().id("chat-sidebar").track_focus(this.handle).size_full().min_h(0).bg(t.chrome).text_size(13)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" && (this.creating || this.confirmDelete)) {
+          this.creating = false;
+          this.confirmDelete = null;
+          this.error = null;
+          cx.stop_propagation();
+          cx.notify();
+        }
+      })
       .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().flex_none().text_size(11.5).text_color(t.dim)
         .child("Rooms")
         .child(div().id("chat-new-toggle").size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
           .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("New room")
           .on_click((_e, cx) => {
             this.creating = !this.creating;
             this.error = null;
             if (this.creating) this.newRoomInput?.focus();
             cx.notify();
           })
-          .child(svg("mods/workspace-chrome/plus.svg").size(14))))
+          .child(svg(ICON("plus")).size(14))))
       .when(this.creating, el => el.child(
-        h_flex().px(10).pb(6).gap(4).items_center().flex_none()
+        h_flex().px(10).pb(6).gap(5).items_center().flex_none()
           .child(Input.new(this.newRoomInput).flex_1().min_w(0).h(26).px(8).rounded(6)
-            .bg(t.surface).border(1).border_color(t.accent).text_size(12).text_color(t.foreground))
-          .child(Button.new().id("chat-new-submit").h(26).px(8).rounded(6).bg(t.accent)
-            .text_size(11).font_semibold().text_color(t.background)
+            .bg(t.background).border_1().border_color(t.accent).text_size(12).text_color(t.foreground))
+          .child(Button.new().id("chat-new-submit").h(26).px(8).rounded(6).bg(t.solid)
+            .text_size(11).font_medium().text_color(t.solid_foreground).cursor_pointer()
             .on_click((_e, cx) => { cx.spawn(async cx => { await this.submitNewRoom(cx); }); })
             .child("Add")),
       ))
@@ -305,13 +401,11 @@ export default class HerdrChat extends View {
             .on_click((_e, cx) => {
               if (!confirming) this.openRoom(room.id, cx);
             })
-            .child(div().size(18).flex_none().rounded(5).bg(selected ? t.accent : t.raised)
-              .flex().items_center().justify_center().text_size(10.5).font_bold()
-              .text_color(selected ? t.background : t.muted).child("#"))
-            .child(div().flex_1().min_w(0).truncate().text_size(13)
-              .text_color(t.foreground).child(room.title || room.id))
+            .child(div().size(18).flex_none().rounded(5).bg(roomTint(room.id))
+              .flex().items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child("#"))
+            .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(room.title || room.id))
             .when(confirming, row => row
-              .child(div().id(`chat-del-ok-${room.id}`).px(6).py(2).rounded(4).bg(t.blocked).text_size(10).font_semibold().text_color(t.background)
+              .child(div().id(`chat-del-ok-${room.id}`).px(6).py(2).rounded(4).bg(t.blocked).text_size(10).font_semibold().text_color("#ffffff")
                 .on_click((_e, cx) => { cx.stop_propagation(); cx.spawn(async cx => { await this.deleteRoomById(room.id, cx); }); })
                 .child("Delete"))
               .child(div().id(`chat-del-no-${room.id}`).px(5).py(2).rounded(4).bg(t.raised).text_size(10).text_color(t.muted)
@@ -321,13 +415,13 @@ export default class HerdrChat extends View {
               .when(room.paused, r => r.child(div().text_size(10).text_color(t.blocked).child("paused")))
               .when(unread > 0 && !selected, r => r.child(
                 div().px(5).h(16).rounded(8).bg(t.accent).flex().items_center()
-                  .text_size(10).font_semibold().text_color(t.background).child(String(unread)),
+                  .text_size(10).font_semibold().text_color("#ffffff").child(String(unread)),
               ))
-              .child(div().id(`chat-del-${room.id}`).size(20).flex_none().rounded(4).flex().items_center().justify_center()
-                .text_size(12).text_color(t.dim).hover(s => s.bg(t.raised).text_color(t.blocked))
+              .child(div().id(`chat-del-${room.id}`).size(20).flex_none().rounded(5).flex().items_center().justify_center()
+                .text_color(t.dim).hover(s => s.bg(t.raised).text_color(t.blocked))
                 .tooltip(`Delete #${room.id}`)
                 .on_click((_e, cx) => { cx.stop_propagation(); this.confirmDelete = room.id; cx.notify(); })
-                .child("×")));
+                .child(svg(ICON("x")).size(11))));
         })));
   }
 
@@ -340,113 +434,235 @@ export default class HerdrChat extends View {
     const agents = liveAgentsFromTerminals(terminals());
     const byTerminal = new Map(agents.map(a => [a.terminal, a]));
     const room = this.activeRoom;
-    const statusDot = st => st === "working" ? t.working : st === "blocked" ? t.blocked : st === "idle" || st === "done" ? t.done : t.dim;
+    const allMatches = this.mentionHit ? filterMentionCandidates(agents, this.mentionHit.query, 999) : [];
+    const candidates = allMatches.slice(0, 8);
+    if (candidates.length > 0 && this.mentionIndex >= candidates.length) {
+      this.mentionIndex = candidates.length - 1;
+    }
 
     if (!room) {
       return v_flex().size_full().items_center().justify_center().gap(10).bg(t.background)
-        .child(div().text_size(15).font_semibold().text_color(t.foreground).child("No chat room selected"))
-        .child(div().text_size(12).text_color(t.muted).child("Click + in ROOMS or run: herdr-chat room create general"));
+        .child(div().size(40).rounded(10).bg(t.surface).border_1().border_color(t.border)
+          .flex().items_center().justify_center().text_size(18).font_bold().text_color(t.muted).child("#"))
+        .child(div().text_size(15).font_semibold().text_color(t.foreground).child("No room selected"))
+        .child(div().text_size(12.5).text_color(t.muted).child("Click + next to Rooms in the sidebar to create a group chat."));
     }
 
     const members = Object.values(room.members ?? {});
-    const candidates = this.mentionHit
-      ? agents.filter(a => !this.mentionHit.query || a.handle.includes(this.mentionHit.query) || a.app.includes(this.mentionHit.query) || a.terminal.toLowerCase().includes(this.mentionHit.query)).slice(0, 6)
-      : [];
+    const canSend = this.draft.trim().length > 0 && !this.busy;
 
-    return v_flex().size_full().bg(t.background)
-      // Header bar: room title + member chips + hop counter
-      .child(h_flex().h(46).px(18).gap(10).items_center().justify_between().border_b(1).border_color(t.border).bg(t.surface)
-        .child(h_flex().gap(8).items_center()
-          .child(div().text_size(14).font_semibold().text_color(t.accent).child("#"))
-          .child(div().text_size(14).font_semibold().text_color(t.foreground).child(room.title || room.id))
-          .child(div().text_size(11).text_color(t.dim).child(`Hop ${room.hop_count ?? 0}/${room.max_hops ?? 6}`)))
-        .child(h_flex().gap(6).items_center().flex_wrap()
+    return v_flex().id("chat-stage-root").track_focus(this.handle).size_full().bg(t.background)
+      .on_key_down((e, cx) => {
+        const k = e.key;
+        // Keyboard navigation for @mention picker
+        if (this.mentionHit && candidates.length > 0) {
+          if (k === "down" || (k === "n" && e.modifiers.control) || (k === "j" && e.modifiers.control)) {
+            this.mentionIndex = stepIndex(this.mentionIndex, 1, candidates.length);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+          }
+          if (k === "up" || (k === "p" && e.modifiers.control) || (k === "k" && e.modifiers.control)) {
+            this.mentionIndex = stepIndex(this.mentionIndex, -1, candidates.length);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+          }
+          if (k === "tab") {
+            if (e.modifiers.shift) {
+              this.mentionIndex = stepIndex(this.mentionIndex, -1, candidates.length);
+            } else {
+              const picked = candidates[this.mentionIndex];
+              if (picked) this.insertMention(picked, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+          }
+          if (k === "escape") {
+            this.mentionHit = null;
+            this.mentionIndex = 0;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+          }
+        } else if (k === "escape" && this.confirmDelete) {
+          this.confirmDelete = null;
+          cx.stop_propagation();
+          cx.notify();
+          return;
+        }
+        // Room switching with Alt+Up / Alt+Down
+        if (e.modifiers.alt && (k === "up" || k === "down") && this.rooms.length > 1) {
+          const idx = this.rooms.findIndex(r => r.id === room.id);
+          const next = this.rooms[stepIndex(idx, k === "down" ? 1 : -1, this.rooms.length)];
+          if (next) this.openRoom(next.id, cx);
+          cx.stop_propagation();
+        }
+      })
+      // Clean 48px Header
+      .child(h_flex().h(48).px(20).gap(12).items_center().justify_between().flex_none()
+        .border_b(1).border_color(t.border).bg(t.chrome)
+        .child(h_flex().gap(9).items_center().min_w(0)
+          .child(div().size(22).flex_none().rounded(6).bg(roomTint(room.id))
+            .flex().items_center().justify_center().text_size(12).font_bold().text_color("#ffffff").child("#"))
+          .child(div().text_size(14.5).font_semibold().text_color(t.foreground).truncate().child(room.title || room.id))
+          .when((room.hop_count ?? 0) > 0 || room.paused, el => el.child(
+            div().px(7).py(2).rounded(99).bg(room.paused ? t.surface : t.raised).border_1().border_color(room.paused ? t.blocked : t.border)
+              .text_size(10.5).text_color(room.paused ? t.blocked : t.muted)
+              .child(`Hop ${room.hop_count ?? 0}/${room.max_hops ?? 6}`),
+          )))
+        .child(h_flex().gap(6).items_center().flex_none()
           .children(members.map(m => {
             const live = byTerminal.get(m.terminal);
             const noReply = memberNoReplyHint(m, live);
-            return h_flex().id(`chip-${m.terminal}`).px(8).py(3).gap(5).rounded(99).bg(t.raised).border(1).border_color(t.border)
-              .items_center().cursor_pointer().hover(s => s.border_color(t.accent))
+            return h_flex().id(`chip-${m.terminal}`).h(26).px(8).gap(6).rounded(99).bg(t.surface).border_1().border_color(t.border)
+              .items_center().cursor_pointer().hover(s => s.bg(t.hover).border_color(t.input))
+              .tooltip(`${live?.spaceName ?? m.alias} · ${live?.app ?? "offline"} (${live?.status ?? "offline"}) — Click to focus terminal`)
               .on_click(() => this.jumpToAgent(m.terminal))
-              .child(div().size(7).rounded(4).bg(statusDot(live?.status)))
-              .child(div().text_size(11).text_color(t.foreground).child(`@${m.alias}`))
-              .when(noReply, el => el.child(div().text_size(10).text_color(t.working).child("· no reply")));
+              .child(this.agentIcon(live ?? { handle: m.alias }, t, 13))
+              .child(div().text_size(11.5).font_medium().text_color(t.foreground).child(`@${m.alias}`))
+              .child(this.statusGlyph(live?.status, t))
+              .when(noReply, el => el.child(div().text_size(10).text_color(t.working).child("no reply")));
           }))
           .when(this.confirmDelete === room.id, row => row
-            .child(Button.new().id("stage-del-ok").px(8).py(3).rounded(6).bg(t.blocked).text_size(11).font_semibold().text_color(t.background)
+            .child(h_flex().id("stage-del-ok").h(26).px(9).rounded(6).bg(t.blocked).items_center().cursor_pointer()
+              .text_size(11).font_semibold().text_color("#ffffff")
               .on_click((_e, cx) => { cx.spawn(async cx => { await this.deleteRoomById(room.id, cx); }); }).child("Confirm delete"))
-            .child(Button.new().id("stage-del-no").px(8).py(3).rounded(6).bg(t.raised).border(1).border_color(t.border).text_size(11).text_color(t.muted)
+            .child(h_flex().id("stage-del-no").h(26).px(8).rounded(6).bg(t.raised).items_center().cursor_pointer()
+              .text_size(11).text_color(t.muted)
               .on_click((_e, cx) => { this.confirmDelete = null; cx.notify(); }).child("Cancel")))
           .when(this.confirmDelete !== room.id, row => row
-            .child(Button.new().id("stage-del").px(8).py(3).rounded(6).bg(t.raised).border(1).border_color(t.border).text_size(11).text_color(t.muted)
-              .hover(s => s.text_color(t.blocked).border_color(t.blocked))
-              .on_click((_e, cx) => { this.confirmDelete = room.id; cx.notify(); }).child("Delete")))))
-      // Paused banner if loop guard tripped
+            .child(div().id("stage-del").size(26).rounded(6).flex().items_center().justify_center().cursor_pointer()
+              .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.blocked))
+              .tooltip(`Delete #${room.id}`)
+              .on_click((_e, cx) => { this.confirmDelete = room.id; cx.notify(); })
+              .child(svg(ICON("x")).size(13))))))
+      // Paused circuit-breaker banner
       .when(Boolean(room.paused), el => el.child(
-        h_flex().px(18).py(8).gap(10).items_center().justify_between().bg(t.surface).border_b(1).border_color(t.border)
+        h_flex().px(20).py(8).gap(12).items_center().justify_between().bg(t.surface).border_b(1).border_color(t.border)
           .child(div().text_size(12).text_color(t.blocked).child(room.pause_reason || "Paused by hop limit"))
-          .child(Button.new().id("chat-resume").px(10).py(4).rounded(6).bg(t.raised).border(1).border_color(t.border)
-            .text_size(11.5).text_color(t.foreground)
+          .child(h_flex().id("chat-resume").h(26).px(10).rounded(6).bg(t.solid).items_center().cursor_pointer()
+            .text_size(11.5).font_medium().text_color(t.solid_foreground)
             .on_click((_e, cx) => { cx.spawn(async cx => { await this.resumePaused(cx); }); })
             .child("Resume")),
       ))
-      // Error / notice banner
+      // Error banner
       .when(Boolean(this.error), el => el.child(
-        div().px(18).py(6).text_size(11.5).text_color(t.blocked).child(this.error),
+        div().px(20).py(6).text_size(11.5).text_color(t.blocked).child(this.error),
       ))
-      // Message stream
-      .child(v_flex().id("chat-messages").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.scroll).px(22).py(16).gap(14)
-        .when(!this.messages.length, el => el.child(
-          div().py(24).text_size(12.5).text_color(t.dim)
-            .child("No messages yet. Type @ to mention any live Herdr agent (e.g. @cc-codex, @site, @grok)."),
-        ))
-        .children(this.messages.map(msg => {
-          const isHuman = msg.from_type === "human";
-          const senderLabel = isHuman ? "You" : `@${msg.from}`;
-          const hhmm = typeof msg.time === "string" ? msg.time.slice(11, 16) : "";
-          return h_flex().id(`msg-${msg.seq}`).gap(11).items_start().w_full()
-            .child(div().size(28).flex_none().rounded(7).bg(isHuman ? t.raised : t.accent)
-              .flex().items_center().justify_center().text_size(11.5).font_semibold()
-              .text_color(isHuman ? t.foreground : t.background)
-              .child(String(msg.from || "U").slice(0, 1).toUpperCase()))
-            .child(v_flex().flex_1().min_w(0).gap(3)
-              .child(h_flex().gap(8).items_baseline()
-                .child(div().id(`sender-${msg.seq}`).text_size(12.5).font_semibold()
-                  .text_color(isHuman ? t.foreground : t.accent)
-                  .when(Boolean(msg.from_terminal), el => el.cursor_pointer().on_click(() => this.jumpToAgent(msg.from_terminal)))
-                  .child(senderLabel))
-                .when(Boolean(msg.from_terminal), el => el.child(
-                  div().text_size(10).text_color(t.dim).child(msg.from_terminal),
+      // Centered Message Stream
+      .child(v_flex().id("chat-messages").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.scroll).px(24).py(18)
+        .child(v_flex().w_full().max_w(780).mx("auto").gap(2)
+          .when(!this.messages.length, el => el.child(
+            v_flex().w_full().py(44).px(20).gap(14).items_center().text_center()
+              .child(div().size(44).rounded(12).bg(roomTint(room.id))
+                .flex().items_center().justify_center().text_size(20).font_bold().text_color("#ffffff").child("#"))
+              .child(v_flex().gap(4).items_center()
+                .child(div().text_size(16).font_semibold().text_color(t.foreground).child(`Welcome to #${room.title || room.id}`))
+                .child(div().max_w(420).text_size(12.5).line_height(1.5).text_color(t.muted)
+                  .child("Mention any live Herdr agent with @ to start cross-project collaboration. Use ↑/↓ and Enter or Tab to pick agents.")))
+              .when(agents.length > 0, box => box.child(
+                v_flex().mt(4).gap(8).items_center()
+                  .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("LIVE AGENTS AVAILABLE NOW"))
+                  .child(h_flex().gap(6).flex_wrap().justify_center().max_w(560)
+                    .children(agents.slice(0, 8).map(agent =>
+                      h_flex().id(`quick-${agent.terminal}`).h(28).px(10).gap(6).rounded(99).bg(t.surface).border_1().border_color(t.border)
+                        .items_center().cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent))
+                        .on_click((_e, cx) => this.insertMention(agent, cx))
+                        .child(this.agentIcon(agent, t, 14))
+                        .child(div().text_size(12).font_medium().text_color(t.foreground).child(`@${agent.handle}`))
+                        .child(this.statusGlyph(agent.status, t)),
+                    ))),
+              )),
+          ))
+          .children(this.messages.map((msg, idx) => {
+            const grouped = sameGroup(this.messages[idx - 1], msg);
+            const isHuman = msg.from_type === "human";
+            const liveSender = msg.from_terminal ? byTerminal.get(msg.from_terminal) : null;
+            const senderLabel = isHuman ? "You" : `@${msg.from}`;
+            const hhmm = typeof msg.time === "string" ? msg.time.slice(11, 16) : "";
+            const subTag = liveSender ? `${liveSender.app}${liveSender.spaceName ? ` · ${liveSender.spaceName}` : ""}` : msg.from_terminal;
+            return h_flex().id(`msg-${msg.seq}`).w_full().px(10).py(grouped ? 2 : 7).mt(grouped ? 0 : 6).gap(12).items_start().rounded(8)
+              .hover(s => s.bg(t.surface))
+              .child(grouped
+                ? div().w(30).flex_none().pt(3).text_right().text_size(9.5).text_color(t.dim).child(hhmm)
+                : isHuman
+                  ? div().size(30).flex_none().rounded(8).bg(t.raised).border_1().border_color(t.border)
+                      .flex().items_center().justify_center().text_size(12).font_semibold().text_color(t.foreground).child("Y")
+                  : div().size(30).flex_none().rounded(8).bg(t.surface).border_1().border_color(t.border)
+                      .flex().items_center().justify_center()
+                      .child(this.agentIcon(liveSender ?? { handle: msg.from }, t, 17)))
+              .child(v_flex().flex_1().min_w(0).gap(3)
+                .when(!grouped, col => col.child(
+                  h_flex().gap(8).items_center()
+                    .child(div().id(`sender-${msg.seq}`).text_size(13).font_semibold()
+                      .text_color(isHuman ? t.foreground : t.accent)
+                      .when(Boolean(msg.from_terminal), el => el.cursor_pointer().hover(s => s.opacity(0.85))
+                        .on_click(() => this.jumpToAgent(msg.from_terminal)))
+                      .child(senderLabel))
+                    .when(Boolean(subTag), el => el.child(
+                      div().px(6).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(subTag),
+                    ))
+                    .child(div().ml("auto").text_size(10.5).text_color(t.dim).child(hhmm)),
                 ))
-                .child(div().ml("auto").text_size(10).text_color(t.dim).child(hhmm)))
-              .child(TextView.markdown(`md-${room.id}-${msg.seq}`, formatMessageMarkdown(msg.text))
-                .w_full().selectable(true).scrollable(false).raw_html(false)
-                .on_link_click(url => {
-                  if (url.startsWith("mention://")) this.jumpToAgent(url.slice("mention://".length));
-                })));
-        })))
-      // Mention autocomplete strip (when typing @...)
-      .when(candidates.length > 0, el => el.child(
-        v_flex().mx(18).mb(6).p(6).gap(2).rounded(8).bg(t.surface).border(1).border_color(t.border)
-          .child(div().px(6).py(2).text_size(9.5).font_semibold().text_color(t.dim).child("LIVE AGENTS (@mention)"))
-          .children(candidates.map(agent =>
-            h_flex().id(`ac-${agent.terminal}`).px(8).py(5).gap(8).rounded(6).items_center().cursor_pointer()
-              .hover(s => s.bg(t.hover))
-              .on_click((_e, cx) => this.insertMention(agent, cx))
-              .child(div().size(7).rounded(4).bg(statusDot(agent.status)))
-              .child(div().text_size(12).font_semibold().text_color(t.foreground).child(`@${agent.handle}`))
-              .child(div().ml("auto").text_size(10.5).text_color(t.muted).child(`${agent.app} · ${agent.status} · ${agent.terminal}`)),
-          )),
-      ))
-      // Composer with native Textarea + InlineToken
-      .child(v_flex().px(18).py(12).gap(6).border_t(1).border_color(t.border).bg(t.surface)
-        .child(Textarea.new(this.composer).w_full().min_h(44).px(10).py(8).rounded(8)
-          .bg(t.background).border(1).border_color(t.border).text_size(12.5).text_color(t.foreground)
-          .token(ctx => div().px(6).py(1).rounded(4).bg(t.selected).text_size(12).font_semibold().text_color(t.accent).child(ctx.token.label || ctx.token.text)))
-        .child(h_flex().items_center().justify_between()
-          .child(div().text_size(10.5).text_color(t.dim).child("Only explicit @mentions wake agents · Enter to send"))
-          .child(Button.new().id("chat-send").px(12).py(4).rounded(6).bg(t.accent).text_size(11.5).font_semibold().text_color(t.background)
-            .on_click((_e, cx) => { cx.spawn(async cx => { await this.sendMessage(cx); }); })
-            .child(this.busy ? "Sending…" : "Send ↵"))));
+                .child(TextView.markdown(`md-${room.id}-${msg.seq}`, formatMessageMarkdown(msg.text))
+                  .w_full().text_size(13).line_height(1.55).selectable(true).scrollable(false).raw_html(false)
+                  .on_link_click(url => {
+                    if (url.startsWith("mention://")) this.jumpToAgent(url.slice("mention://".length));
+                  })));
+          }))))
+      // Bottom Centered Composer + Keyboard-Navigable @mention Picker
+      .child(v_flex().w_full().flex_none().px(24).pb(16).pt(6)
+        .child(v_flex().w_full().max_w(780).mx("auto").gap(8)
+          .when(candidates.length > 0, el => el.child(
+            v_flex().w_full().p(6).gap(2).rounded(10).bg(t.popover).border_1().border_color(t.input)
+              .child(h_flex().px(8).py(4).items_center().justify_between()
+                .child(div().text_size(10.5).font_semibold().text_color(t.dim)
+                  .child(allMatches.length > candidates.length
+                    ? `Mention live agent (${candidates.length} of ${allMatches.length} — type to filter)`
+                    : `Mention live agent (${allMatches.length})`))
+                .child(div().text_size(10).text_color(t.dim).child("↑↓ move · ↵ / Tab insert · Esc close")))
+              .children(candidates.map((agent, idx) => {
+                const active = idx === this.mentionIndex;
+                const showSpace = Boolean(agent.spaceName) && agent.spaceName.toLowerCase() !== agent.handle.toLowerCase();
+                return h_flex().id(`ac-${agent.terminal}`).h(34).px(8).gap(9).rounded(7).items_center().cursor_pointer()
+                  .bg(active ? t.selected : t.popover)
+                  .hover(s => s.bg(active ? t.selected : t.hover))
+                  .on_click((_e, cx) => this.insertMention(agent, cx))
+                  .child(div().w(2).h(16).rounded(1).bg(active ? t.accent : t.popover))
+                  .child(this.agentIcon(agent, t, 15))
+                  .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(`@${agent.handle}`))
+                  .when(showSpace, row => row.child(
+                    div().px(6).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(agent.spaceName),
+                  ))
+                  .child(h_flex().ml("auto").gap(6).items_center()
+                    .child(div().text_size(11).text_color(t.dim).child(`${agent.app} · ${agent.status}`))
+                    .child(this.statusGlyph(agent.status, t)));
+              })),
+          ))
+          .child(v_flex().id("chat-composer-card").w_full().p(10).gap(8).rounded(12).bg(t.surface).border_1()
+            .border_color(this.composerFocused ? t.accent : t.border)
+            .on_click(() => this.composer?.focus())
+            .child(Input.new(this.composer).w_full().h(28).px(4).text_size(13).text_color(t.foreground)
+              .token(ctx => h_flex().px(6).py(1).rounded(5).bg(t.selected).border_1().border_color(t.accent)
+                .items_center().text_size(12).font_semibold().text_color(t.accent).child(ctx.token.label || ctx.token.text)))
+            .child(h_flex().items_center().justify_between().pt(2)
+              .child(h_flex().gap(6).items_center()
+                .child(h_flex().id("chat-at-btn").h(24).px(8).gap(4).rounded(6).bg(t.raised).border_1().border_color(t.border)
+                  .items_center().cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+                  .text_size(11.5).font_semibold().text_color(t.muted)
+                  .tooltip("Pick a live agent to @mention")
+                  .on_click((_e, cx) => this.triggerAtPicker(cx))
+                  .child("@ Mention"))
+                .child(div().text_size(10.5).text_color(t.dim).child("Only explicit @mentions wake agents · Alt+↑↓ switch room")))
+              .child(h_flex().id("chat-send").h(26).px(12).rounded(7).items_center().cursor_pointer()
+                .bg(canSend ? t.solid : t.raised)
+                .text_size(11.5).font_semibold()
+                .text_color(canSend ? t.solid_foreground : t.dim)
+                .when(canSend, el => el.hover(s => s.opacity(0.9)))
+                .on_click((_e, cx) => { if (canSend) cx.spawn(async cx => { await this.sendMessage(cx); }); })
+                .child(this.busy ? "Sending…" : "Send ↵"))))));
   }
 
   render(cx) {

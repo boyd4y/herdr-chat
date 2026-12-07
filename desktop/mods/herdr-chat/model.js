@@ -51,6 +51,7 @@ export function liveAgentsFromTerminals(list) {
       terminal: t.address,
       handle,
       app,
+      program: t.program ?? null,
       status: terminalStatus(t),
       spaceName: rawSpace,
       spaceId: t.labels?.["herdr.space"] ?? null,
@@ -58,6 +59,26 @@ export function liveAgentsFromTerminals(list) {
       turn: typeof t.turn === "number" ? t.turn : null,
     };
   });
+}
+
+/** Filters and ranks live agents for the @mention picker (ready agents first). */
+export function filterMentionCandidates(agents, query = "", limit = 8) {
+  const q = String(query || "").trim().toLowerCase();
+  const rank = st => st === "idle" || st === "done" ? 0 : st === "working" ? 1 : st === "blocked" ? 2 : 3;
+  return (agents ?? [])
+    .filter(a => !q ||
+      a.handle.toLowerCase().includes(q) ||
+      a.app.toLowerCase().includes(q) ||
+      (a.spaceName ?? "").toLowerCase().includes(q) ||
+      a.terminal.toLowerCase().includes(q))
+    .sort((a, b) => rank(a.status) - rank(b.status) || a.handle.localeCompare(b.handle))
+    .slice(0, limit);
+}
+
+export function stepIndex(current, delta, length) {
+  if (!length) return 0;
+  const safe = Number.isFinite(current) ? current : 0;
+  return ((safe + delta) % length + length) % length;
 }
 
 export function unreadCount(room) {

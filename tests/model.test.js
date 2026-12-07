@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  formatMessageMarkdown, liveAgentsFromTerminals, memberNoReplyHint, mentionQueryAtCursor, unreadCount,
+  filterMentionCandidates, formatMessageMarkdown, liveAgentsFromTerminals,
+  memberNoReplyHint, mentionQueryAtCursor, stepIndex, unreadCount,
 } from "../desktop/mods/herdr-chat/model.js";
 
 test("liveAgentsFromTerminals discovers running agents without registration", () => {
@@ -37,4 +38,17 @@ test("unreadCount and memberNoReplyHint report read-only badges accurately", () 
   assert.equal(memberNoReplyHint({ pending_reply: { seq: 4, turn: 2 } }, { status: "done", turn: 3 }), true);
   assert.equal(memberNoReplyHint({ pending_reply: { seq: 4, turn: 2 } }, { status: "working", turn: 3 }), false);
   assert.equal(memberNoReplyHint({ pending_reply: null }, { status: "done", turn: 3 }), false);
+});
+
+test("filterMentionCandidates ranks ready agents first and stepIndex wraps cleanly", () => {
+  const agents = [
+    { handle: "site", app: "claude", spaceName: "site", terminal: "t2", status: "working" },
+    { handle: "cc", app: "codex", spaceName: "cc", terminal: "t1", status: "idle" },
+    { handle: "grok", app: "grok", spaceName: "tools", terminal: "t3", status: "done" },
+  ];
+  assert.deepEqual(filterMentionCandidates(agents, "").map(a => a.handle), ["cc", "grok", "site"]);
+  assert.deepEqual(filterMentionCandidates(agents, "si").map(a => a.handle), ["site"]);
+  assert.equal(stepIndex(0, -1, 3), 2);
+  assert.equal(stepIndex(2, 1, 3), 0);
+  assert.equal(stepIndex(0, 1, 0), 0);
 });
