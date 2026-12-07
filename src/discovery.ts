@@ -29,38 +29,52 @@ function shortApp(app: string): string {
  * Any live terminal reporting an agent status (OSC 7501) is eligible.
  */
 export function discoverLiveAgents(terminals: HcTerminal[]): LiveAgent[] {
-  const eligible = terminals.filter(
-    t => t.state === "live" && Boolean(t.status?.app || t.status?.state),
-  );
+  const eligible = terminals
+    .filter(t => t.state === "live" && Boolean(t.status?.app || t.status?.state))
+    .slice()
+    .sort((a, b) => a.address.localeCompare(b.address));
 
-  // Count space names so we only use bare space name as default handle when unique.
+  // Count space names and (space, app) pairs so handles are deterministic and collision-free.
   const spaceCounts = new Map<string, number>();
+  const spaceAppCounts = new Map<string, number>();
   const appCounts = new Map<string, number>();
   const prelim = eligible.map(t => {
     const machine = t.address.includes("/") ? t.address.split("/")[0]! : null;
     const rawSpace = spaceNameFromLabels(t.labels ?? {});
     const spaceSlug = rawSpace ? slugify(rawSpace) : null;
     const app = shortApp(t.status?.app || t.foreground?.name || "agent");
-    if (spaceSlug) spaceCounts.set(spaceSlug, (spaceCounts.get(spaceSlug) ?? 0) + 1);
+    if (spaceSlug) {
+      spaceCounts.set(spaceSlug, (spaceCounts.get(spaceSlug) ?? 0) + 1);
+      const saKey = `${spaceSlug}\0${app}`;
+      spaceAppCounts.set(saKey, (spaceAppCounts.get(saKey) ?? 0) + 1);
+    }
     appCounts.set(app, (appCounts.get(app) ?? 0) + 1);
     return { t, machine, rawSpace, spaceSlug, app };
   });
 
-  const usedHandles = new Set<string>();
   return prelim.map(({ t, machine, rawSpace, spaceSlug, app }) => {
     const aliases = new Set<string>();
     const addrLower = t.address.toLowerCase();
+    const shortAddr = addrLower.split("/").at(-1) ?? addrLower;
     aliases.add(addrLower);
 
-    // Pick a clean default handle: space name if unique, else space-app, else app, else address.
+    // Pick a clean default handle: space name if unique, else space-app if unique in space, else space-addr.
     let preferred = addrLower;
     if (spaceSlug && (spaceCounts.get(spaceSlug) ?? 0) === 1) {
       preferred = machine ? `${slugify(machine)}/${spaceSlug}` : spaceSlug;
       aliases.add(spaceSlug);
     } else if (spaceSlug) {
+      const saKey = `${spaceSlug}\0${app}`;
       const combined = `${spaceSlug}-${app}`;
-      preferred = usedHandles.has(combined) ? `${spaceSlug}-${addrLower.split("/").at(-1)}` : combined;
-      aliases.add(combined);
+      if ((spaceAppCounts.get(saKey) ?? 0) === 1) {
+        preferred = machine ? `${slugify(machine)}/${combined}` : combined;
+        aliases.add(combined);
+      } else {
+        const disambig = `${spaceSlug}-${shortAddr}`;
+        preferred = machine ? `${slugify(machine)}/${disambig}` : disambig;
+        aliases.add(disambig);
+        aliases.add(combined);
+      }
     } else if ((appCounts.get(app) ?? 0) === 1) {
       preferred = app;
       aliases.add(app);
@@ -72,7 +86,6 @@ export function discoverLiveAgents(terminals: HcTerminal[]): LiveAgent[] {
       if (nameSlug) aliases.add(nameSlug);
     }
     aliases.add(preferred);
-    usedHandles.add(preferred);
 
     return {
       terminal: t.address,

@@ -21,32 +21,45 @@ function shortApp(terminal) {
 
 /** Discover live agent terminals directly from Herdr's reactive terminals() list. */
 export function liveAgentsFromTerminals(list) {
-  const eligible = (list ?? []).filter(t => t && t.state === "live" && (t.program?.agent || terminalStatus(t) !== "unknown"));
+  const eligible = (list ?? [])
+    .filter(t => t && t.state === "live" && (t.program?.agent || terminalStatus(t) !== "unknown"))
+    .slice()
+    .sort((a, b) => String(a.address ?? "").localeCompare(String(b.address ?? "")));
   const spaceCounts = new Map();
+  const spaceAppCounts = new Map();
   const appCounts = new Map();
   const prelim = eligible.map(t => {
     const machine = typeof t.address === "string" && t.address.includes("/") ? t.address.split("/")[0] : null;
     const rawSpace = typeof t.labels?.where === "string" ? t.labels.where.split("/")[0]?.trim() || null : null;
     const spaceSlug = rawSpace ? slugify(rawSpace) : null;
     const app = shortApp(t);
-    if (spaceSlug) spaceCounts.set(spaceSlug, (spaceCounts.get(spaceSlug) ?? 0) + 1);
+    if (spaceSlug) {
+      spaceCounts.set(spaceSlug, (spaceCounts.get(spaceSlug) ?? 0) + 1);
+      const saKey = `${spaceSlug}\0${app}`;
+      spaceAppCounts.set(saKey, (spaceAppCounts.get(saKey) ?? 0) + 1);
+    }
     appCounts.set(app, (appCounts.get(app) ?? 0) + 1);
     return { t, machine, rawSpace, spaceSlug, app };
   });
 
-  const used = new Set();
   return prelim.map(({ t, machine, rawSpace, spaceSlug, app }) => {
     const addrLower = String(t.address).toLowerCase();
+    const shortAddr = addrLower.split("/").at(-1) ?? addrLower;
     let handle = addrLower;
     if (spaceSlug && spaceCounts.get(spaceSlug) === 1) {
       handle = machine ? `${slugify(machine)}/${spaceSlug}` : spaceSlug;
     } else if (spaceSlug) {
+      const saKey = `${spaceSlug}\0${app}`;
       const combined = `${spaceSlug}-${app}`;
-      handle = used.has(combined) ? `${spaceSlug}-${addrLower.split("/").at(-1)}` : combined;
+      if ((spaceAppCounts.get(saKey) ?? 0) === 1) {
+        handle = machine ? `${slugify(machine)}/${combined}` : combined;
+      } else {
+        const disambig = `${spaceSlug}-${shortAddr}`;
+        handle = machine ? `${slugify(machine)}/${disambig}` : disambig;
+      }
     } else if (appCounts.get(app) === 1) {
       handle = app;
     }
-    used.add(handle);
     return {
       terminal: t.address,
       handle,
@@ -62,23 +75,51 @@ export function liveAgentsFromTerminals(list) {
 }
 
 /** Filters and ranks live agents for the @mention picker (ready agents first). */
-export function filterMentionCandidates(agents, query = "", limit = 8) {
+export function filterMentionCandidates(agents, query = "", limit = Infinity) {
   const q = String(query || "").trim().toLowerCase();
   const rank = st => st === "idle" || st === "done" ? 0 : st === "working" ? 1 : st === "blocked" ? 2 : 3;
-  return (agents ?? [])
+  const sorted = (agents ?? [])
     .filter(a => !q ||
       a.handle.toLowerCase().includes(q) ||
       a.app.toLowerCase().includes(q) ||
       (a.spaceName ?? "").toLowerCase().includes(q) ||
       a.terminal.toLowerCase().includes(q))
-    .sort((a, b) => rank(a.status) - rank(b.status) || a.handle.localeCompare(b.handle))
-    .slice(0, limit);
+    .sort((a, b) => rank(a.status) - rank(b.status) || a.handle.localeCompare(b.handle));
+  return Number.isFinite(limit) ? sorted.slice(0, limit) : sorted;
 }
 
 export function stepIndex(current, delta, length) {
   if (!length) return 0;
   const safe = Number.isFinite(current) ? current : 0;
   return ((safe + delta) % length + length) % length;
+}
+
+/** Computes a sliding visible slice that keeps selectedIndex in view. */
+export function visibleWindow(items, selectedIndex, maxVisible = 7) {
+  const total = items.length;
+  if (total <= maxVisible) {
+    return { start: 0, end: total, items, above: 0, below: 0 };
+  }
+  const idx = Math.max(0, Math.min(selectedIndex, total - 1));
+  const half = Math.floor(maxVisible / 2);
+  let start = Math.max(0, idx - half);
+  if (start + maxVisible > total) start = total - maxVisible;
+  const end = start + maxVisible;
+  return {
+    start,
+    end,
+    items: items.slice(start, end),
+    above: start,
+    below: total - end,
+  };
+}
+
+/** Formats an ISO timestamp as local HH:MM. */
+export function formatLocalTime(iso) {
+  if (typeof iso !== "string" || !iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(11, 16);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
 export function unreadCount(room) {

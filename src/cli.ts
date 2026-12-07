@@ -37,6 +37,7 @@ function parseArgs(args: string[], valued: readonly string[]): Parsed {
   const out: Parsed = { pos: [], values: new Map(), flags: new Set() };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
+    if (arg === "--") { out.pos.push(...args.slice(i + 1)); break; }
     if (arg === "-h" || arg === "--help") { out.flags.add("help"); continue; }
     if (!arg.startsWith("--")) { out.pos.push(arg); continue; }
     const eq = arg.indexOf("=");
@@ -245,8 +246,13 @@ function cmdRead(args: string[]): number {
   const limit = p.values.has("limit") ? Number(p.values.get("limit")) : 30;
   const messages = readMessages(roomId, { since, limit, home });
   if (p.flags.has("mark-read")) markHumanRead(roomId, undefined, home);
+  const formatTime = (iso: string): string => {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso.slice(11, 16);
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  };
   const text = messages.length
-    ? messages.map(m => `[#${m.seq} ${m.time.slice(11, 16)}] ${m.from_type === "human" ? "you" : "@" + m.from}: ${m.text}`).join("\n")
+    ? messages.map(m => `[#${m.seq} ${formatTime(m.time)}] ${m.from_type === "human" ? "you" : "@" + m.from}: ${m.text}`).join("\n")
     : `No messages in #${room.id}.`;
   return printOut(p, { room, messages }, text);
 }

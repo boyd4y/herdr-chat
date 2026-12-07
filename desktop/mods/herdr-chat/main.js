@@ -1,13 +1,18 @@
-// Scheme A dual-mode GPUI mod for herdr-chat:
+// Scheme A multi-mode GPUI mod for herdr-chat:
+// - props.confirmDelete: Native modal dialog for confirming permanent room deletion.
 // - props.sidebar === true: Native-styled Virtual Spaces ("Rooms") section in the left sidebar.
 // - default: Refined, keyboard-first full-stage Group Chat canvas.
 
 import { View, div, image, svg } from "gpui-kit";
-import { Button, Input, InputState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
-import { checking, exec, focused, layout, props, run, setShared, shared, spaces, terminals, theme, watchFolder } from "herdr";
+import { Input, InputState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import {
-  chatArgv, filterMentionCandidates, formatMessageMarkdown, liveAgentsFromTerminals,
-  memberNoReplyHint, mentionQueryAtCursor, stepIndex, unreadCount,
+  checking, closeOverlay, exec, focused, layout, openOverlay,
+  props, run, setShared, shared, spaces, terminals, theme, watchFolder,
+} from "herdr";
+import {
+  chatArgv, filterMentionCandidates, formatLocalTime, formatMessageMarkdown,
+  liveAgentsFromTerminals, memberNoReplyHint, mentionQueryAtCursor,
+  stepIndex, unreadCount, visibleWindow,
 } from "./model.js";
 
 const STAGE_STACK = "stage";
@@ -35,6 +40,10 @@ function isChatActive() {
   return findNode(layout(), STAGE_STACK)?.active === CHAT_CHILD;
 }
 
+function bumpChatRev() {
+  setShared("herdr-chat.rev", (Number(shared("herdr-chat.rev")) || 0) + 1);
+}
+
 async function runChatCli(args) {
   const argv = chatArgv(args);
   const res = await exec(argv[0], argv.slice(1));
@@ -51,17 +60,20 @@ function sameGroup(prev, cur) {
 
 export default class HerdrChat extends View {
   init(_props, cx) {
+    const p = props() ?? {};
     this.closed = false;
-    this.sidebarMode = Boolean(props()?.sidebar);
+    this.dialogSpec = p.confirmDelete ?? null;
+    this.dialogOverlay = p.overlay ?? null;
+    this.sidebarMode = !this.dialogSpec && Boolean(p.sidebar);
     this.handle = cx.focus_handle();
     this.rooms = [];
     this.messages = [];
     this.activeRoom = null;
     this.loadingRoomId = null;
+    this.lastRev = Number(shared("herdr-chat.rev")) || 0;
     this.error = null;
     this.busy = false;
     this.creating = false;
-    this.confirmDelete = null;
     this.mentionHit = null;
     this.mentionIndex = 0;
     this.composerFocused = false;
@@ -70,6 +82,11 @@ export default class HerdrChat extends View {
     this.watchPending = null;
     this.lastSpaceId = spaces().find(s => s.active)?.id ?? null;
     this.lastFocusedTerminal = focused()?.terminal ?? null;
+
+    if (this.dialogSpec) {
+      this.handle.focus();
+      return;
+    }
 
     if (this.sidebarMode) {
       this.newRoomInput = InputState.new({ placeholder: "room-name…" });
@@ -121,7 +138,7 @@ export default class HerdrChat extends View {
 
   currentCandidates() {
     if (!this.mentionHit) return [];
-    return filterMentionCandidates(liveAgentsFromTerminals(terminals()), this.mentionHit.query, 8);
+    return filterMentionCandidates(liveAgentsFromTerminals(terminals()), this.mentionHit.query);
   }
 
   async bootstrap(cx) {
@@ -161,7 +178,7 @@ export default class HerdrChat extends View {
       const currentId = (typeof selected === "string" && this.rooms.some(r => r.id === selected))
         ? selected
         : (this.rooms[0]?.id ?? null);
-      if (currentId && currentId !== selected) setShared("herdr-chat.room", currentId);
+      if (currentId !== selected) setShared("herdr-chat.room", currentId);
       if (!this.sidebarMode && currentId) {
         const prevRoomId = this.activeRoom?.id ?? null;
         this.loadingRoomId = currentId;
@@ -179,6 +196,7 @@ export default class HerdrChat extends View {
         }
       } else {
         this.activeRoom = this.rooms.find(r => r.id === currentId) ?? null;
+        if (!currentId) this.messages = [];
       }
     } catch (err) {
       this.loadingRoomId = null;
@@ -192,6 +210,48 @@ export default class HerdrChat extends View {
     run("layout.select", { stack: STAGE_STACK, child: CHAT_CHILD });
     cx.notify();
     cx.spawn(async cx => { await this.refresh(cx); });
+  }
+
+  openDeleteDialog(room) {
+    if (!room?.id) return;
+    openOverlay({
+      mod: "herdr-chat",
+      kind: "dialog",
+      width: 400,
+      height: 185,
+      props: {
+        confirmDelete: {
+          id: room.id,
+          title: room.title || room.id,
+          messageCount: room.last_seq ?? 0,
+        },
+      },
+    });
+  }
+
+  async confirmDeleteRoom(cx) {
+    const roomId = this.dialogSpec?.id;
+    if (!roomId || this.busy) return;
+    this.busy = true;
+    this.error = null;
+    cx.notify();
+    try {
+      await runChatCli(["room", "delete", roomId, "--json"]);
+      const rooms = JSON.parse(await runChatCli(["room", "ls", "--json"]));
+      const nextId = rooms[0]?.id ?? null;
+      if (shared("herdr-chat.room") === roomId) {
+        setShared("herdr-chat.room", nextId);
+        if (!nextId && isChatActive()) {
+          run("layout.select", { stack: STAGE_STACK, child: WORK_CHILD });
+        }
+      }
+      bumpChatRev();
+      if (this.dialogOverlay) closeOverlay(this.dialogOverlay);
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : String(err);
+      this.busy = false;
+      if (!this.closed) cx.notify();
+    }
   }
 
   jumpToAgent(handleOrTerminal) {
@@ -209,18 +269,21 @@ export default class HerdrChat extends View {
   }
 
   async submitNewRoom(cx) {
-    const name = (this.newRoomInput?.value() ?? "").trim().toLowerCase();
+    const raw = (this.newRoomInput?.value() ?? "").trim();
+    const name = raw.toLowerCase().replace(/\s+/g, "-");
     if (!name || this.busy) return;
     this.busy = true;
     this.error = null;
     cx.notify();
     try {
       if (!this.rooms.some(r => r.id === name)) {
-        await runChatCli(["room", "create", name, "--json"]);
+        const createArgs = ["room", "create", name, ...(raw !== name ? ["--title", raw] : []), "--json"];
+        await runChatCli(createArgs);
       }
       this.newRoomInput.set_value("");
       this.creating = false;
       setShared("herdr-chat.room", name);
+      bumpChatRev();
       run("layout.select", { stack: STAGE_STACK, child: CHAT_CHILD });
       await this.refresh(cx);
     } catch (err) {
@@ -272,9 +335,10 @@ export default class HerdrChat extends View {
     this.error = null;
     cx.notify();
     try {
-      await runChatCli(["post", roomId, text, "--human", "--json"]);
+      await runChatCli(["post", "--human", "--json", "--", roomId, text]);
       this.composer.set_value("");
       this.draft = "";
+      bumpChatRev();
       await this.refresh(cx);
       this.composer.focus();
     } catch (err) {
@@ -290,6 +354,7 @@ export default class HerdrChat extends View {
     if (!roomId) return;
     try {
       await runChatCli(["room", "resume", roomId, "--json"]);
+      bumpChatRev();
       await this.refresh(cx);
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err);
@@ -297,28 +362,11 @@ export default class HerdrChat extends View {
     }
   }
 
-  async deleteRoomById(roomId, cx) {
-    if (!roomId || this.busy) return;
-    this.busy = true;
-    this.confirmDelete = null;
-    this.error = null;
-    cx.notify();
-    try {
-      await runChatCli(["room", "delete", roomId, "--json"]);
-      const remaining = this.rooms.filter(r => r.id !== roomId);
-      const nextId = remaining[0]?.id ?? null;
-      if (shared("herdr-chat.room") === roomId) {
-        setShared("herdr-chat.room", nextId);
-        if (!nextId && isChatActive()) {
-          run("layout.select", { stack: STAGE_STACK, child: WORK_CHILD });
-        }
-      }
-      await this.refresh(cx);
-    } catch (err) {
-      this.error = err instanceof Error ? err.message : String(err);
-    } finally {
-      this.busy = false;
-      if (!this.closed) cx.notify();
+  syncRevision(cx) {
+    const rev = Number(shared("herdr-chat.rev")) || 0;
+    if (rev !== this.lastRev && !checking()) {
+      this.lastRev = rev;
+      cx.spawn(async cx => { await this.refresh(cx); });
     }
   }
 
@@ -340,7 +388,57 @@ export default class HerdrChat extends View {
     return div().size(7).flex_none().rounded(4).bg(color);
   }
 
+  renderDeleteDialog(t) {
+    const spec = this.dialogSpec;
+    const count = Number(spec?.messageCount) || 0;
+    const msgWord = count === 1 ? "1 message" : `${count} messages`;
+    return v_flex()
+      .id("chat-delete-dialog")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "enter") {
+          cx.stop_propagation();
+          cx.spawn(async cx => { await this.confirmDeleteRoom(cx); });
+        } else if (e.key === "escape") {
+          cx.stop_propagation();
+          if (this.dialogOverlay) closeOverlay(this.dialogOverlay);
+        }
+      })
+      .size_full()
+      .min_h(0)
+      .p(18)
+      .gap(12)
+      .rounded(8)
+      .bg(t.popover)
+      .text_size(13)
+      .child(h_flex().items_center().gap(8)
+        .child(div().size(20).flex_none().rounded(5).bg(roomTint(spec.id))
+          .flex().items_center().justify_center().text_size(11).font_bold().text_color("#ffffff").child("#"))
+        .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).truncate()
+          .child(`Delete #${spec.title || spec.id}?`))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(v_flex().flex_1().min_h(0).gap(6)
+        .child(div().text_size(12.5).line_height(1.45).text_color(t.muted)
+          .child(`This permanently removes #${spec.id} and its ${msgWord}. Running agents will not be stopped.`))
+        .when(Boolean(this.error), el => el.child(
+          div().text_size(11.5).text_color(t.blocked).child(this.error),
+        )))
+      .child(h_flex().justify_end().gap(8).text_size(12)
+        .child(h_flex().id("chat-dlg-cancel").h(32).px(14).items_center().rounded(8)
+          .border_1().border_color(t.input).bg(t.raised).text_color(t.foreground).cursor_pointer()
+          .hover(s => s.opacity(0.88))
+          .on_click(() => { if (this.dialogOverlay) closeOverlay(this.dialogOverlay); })
+          .child("Cancel"))
+        .child(h_flex().id("chat-dlg-confirm").h(32).px(14).items_center().rounded(8)
+          .border_1().border_color(t.blocked).bg(t.blocked).text_color("#ffffff").font_semibold().cursor_pointer()
+          .hover(s => s.opacity(0.88))
+          .on_click((_e, cx) => { cx.spawn(async cx => { await this.confirmDeleteRoom(cx); }); })
+          .child(this.busy ? "Deleting…" : "Delete room")));
+  }
+
   renderSidebar(t, cx) {
+    this.syncRevision(cx);
+
     // Auto-switch back to work stage whenever user selects a native Space or Agent in the sidebar.
     const currentSpace = spaces().find(s => s.active)?.id ?? null;
     const currentTerm = focused()?.terminal ?? null;
@@ -355,9 +453,8 @@ export default class HerdrChat extends View {
 
     return v_flex().id("chat-sidebar").track_focus(this.handle).size_full().min_h(0).bg(t.chrome).text_size(13)
       .on_key_down((e, cx) => {
-        if (e.key === "escape" && (this.creating || this.confirmDelete)) {
+        if (e.key === "escape" && this.creating) {
           this.creating = false;
-          this.confirmDelete = null;
           this.error = null;
           cx.stop_propagation();
           cx.notify();
@@ -379,8 +476,9 @@ export default class HerdrChat extends View {
         h_flex().px(10).pb(6).gap(5).items_center().flex_none()
           .child(Input.new(this.newRoomInput).flex_1().min_w(0).h(26).px(8).rounded(6)
             .bg(t.background).border_1().border_color(t.accent).text_size(12).text_color(t.foreground))
-          .child(Button.new().id("chat-new-submit").h(26).px(8).rounded(6).bg(t.solid)
+          .child(h_flex().id("chat-new-submit").h(26).px(8).items_center().rounded(6).bg(t.solid)
             .text_size(11).font_medium().text_color(t.solid_foreground).cursor_pointer()
+            .hover(s => s.opacity(0.9))
             .on_click((_e, cx) => { cx.spawn(async cx => { await this.submitNewRoom(cx); }); })
             .child("Add")),
       ))
@@ -394,38 +492,29 @@ export default class HerdrChat extends View {
         .children(this.rooms.map(room => {
           const selected = showingChat && room.id === activeId;
           const unread = unreadCount(room);
-          const confirming = this.confirmDelete === room.id;
           return h_flex().id(`chat-room-${room.id}`).h(30).px(8).gap(9).rounded(6).items_center().cursor_pointer()
             .bg(selected ? t.selected : t.chrome)
             .hover(s => s.bg(selected ? t.selected : t.hover))
-            .on_click((_e, cx) => {
-              if (!confirming) this.openRoom(room.id, cx);
-            })
+            .on_click((_e, cx) => this.openRoom(room.id, cx))
             .child(div().size(18).flex_none().rounded(5).bg(roomTint(room.id))
               .flex().items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child("#"))
             .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(room.title || room.id))
-            .when(confirming, row => row
-              .child(div().id(`chat-del-ok-${room.id}`).px(6).py(2).rounded(4).bg(t.blocked).text_size(10).font_semibold().text_color("#ffffff")
-                .on_click((_e, cx) => { cx.stop_propagation(); cx.spawn(async cx => { await this.deleteRoomById(room.id, cx); }); })
-                .child("Delete"))
-              .child(div().id(`chat-del-no-${room.id}`).px(5).py(2).rounded(4).bg(t.raised).text_size(10).text_color(t.muted)
-                .on_click((_e, cx) => { cx.stop_propagation(); this.confirmDelete = null; cx.notify(); })
-                .child("Cancel")))
-            .when(!confirming, row => row
-              .when(room.paused, r => r.child(div().text_size(10).text_color(t.blocked).child("paused")))
-              .when(unread > 0 && !selected, r => r.child(
-                div().px(5).h(16).rounded(8).bg(t.accent).flex().items_center()
-                  .text_size(10).font_semibold().text_color("#ffffff").child(String(unread)),
-              ))
-              .child(div().id(`chat-del-${room.id}`).size(20).flex_none().rounded(5).flex().items_center().justify_center()
-                .text_color(t.dim).hover(s => s.bg(t.raised).text_color(t.blocked))
-                .tooltip(`Delete #${room.id}`)
-                .on_click((_e, cx) => { cx.stop_propagation(); this.confirmDelete = room.id; cx.notify(); })
-                .child(svg(ICON("x")).size(11))));
+            .when(room.paused, r => r.child(div().text_size(10).text_color(t.blocked).child("paused")))
+            .when(unread > 0 && !selected, r => r.child(
+              div().px(5).h(16).rounded(8).bg(t.accent).flex().items_center()
+                .text_size(10).font_semibold().text_color("#ffffff").child(String(unread)),
+            ))
+            .child(div().id(`chat-del-${room.id}`).size(20).flex_none().rounded(5).flex().items_center().justify_center()
+              .opacity(selected ? 0.65 : 0.35).text_color(t.dim).hover(s => s.opacity(1).bg(t.raised).text_color(t.blocked))
+              .tooltip(`Delete #${room.id}`)
+              .on_click((_e, cx) => { cx.stop_propagation(); this.openDeleteDialog(room); })
+              .child(svg(ICON("x")).size(11)));
         })));
   }
 
   renderStage(t, cx) {
+    this.syncRevision(cx);
+
     const selectedId = shared("herdr-chat.room");
     if (typeof selectedId === "string" && selectedId && this.activeRoom?.id !== selectedId && this.loadingRoomId !== selectedId && !this.busy) {
       this.loadingRoomId = selectedId;
@@ -434,11 +523,11 @@ export default class HerdrChat extends View {
     const agents = liveAgentsFromTerminals(terminals());
     const byTerminal = new Map(agents.map(a => [a.terminal, a]));
     const room = this.activeRoom;
-    const allMatches = this.mentionHit ? filterMentionCandidates(agents, this.mentionHit.query, 999) : [];
-    const candidates = allMatches.slice(0, 8);
+    const candidates = this.mentionHit ? filterMentionCandidates(agents, this.mentionHit.query) : [];
     if (candidates.length > 0 && this.mentionIndex >= candidates.length) {
       this.mentionIndex = candidates.length - 1;
     }
+    const pickerWindow = visibleWindow(candidates, this.mentionIndex, 7);
 
     if (!room) {
       return v_flex().size_full().items_center().justify_center().gap(10).bg(t.background)
@@ -450,11 +539,11 @@ export default class HerdrChat extends View {
 
     const members = Object.values(room.members ?? {});
     const canSend = this.draft.trim().length > 0 && !this.busy;
+    const latestNotice = (room.notices ?? []).find(n => n.seq === room.last_seq) ?? null;
 
     return v_flex().id("chat-stage-root").track_focus(this.handle).size_full().bg(t.background)
       .on_key_down((e, cx) => {
         const k = e.key;
-        // Keyboard navigation for @mention picker
         if (this.mentionHit && candidates.length > 0) {
           if (k === "down" || (k === "n" && e.modifiers.control) || (k === "j" && e.modifiers.control)) {
             this.mentionIndex = stepIndex(this.mentionIndex, 1, candidates.length);
@@ -486,13 +575,7 @@ export default class HerdrChat extends View {
             cx.notify();
             return;
           }
-        } else if (k === "escape" && this.confirmDelete) {
-          this.confirmDelete = null;
-          cx.stop_propagation();
-          cx.notify();
-          return;
         }
-        // Room switching with Alt+Up / Alt+Down
         if (e.modifiers.alt && (k === "up" || k === "down") && this.rooms.length > 1) {
           const idx = this.rooms.findIndex(r => r.id === room.id);
           const next = this.rooms[stepIndex(idx, k === "down" ? 1 : -1, this.rooms.length)];
@@ -516,28 +599,29 @@ export default class HerdrChat extends View {
           .children(members.map(m => {
             const live = byTerminal.get(m.terminal);
             const noReply = memberNoReplyHint(m, live);
-            return h_flex().id(`chip-${m.terminal}`).h(26).px(8).gap(6).rounded(99).bg(t.surface).border_1().border_color(t.border)
+            const errTip = m.last_error ? ` · Error: ${m.last_error}` : "";
+            return h_flex().id(`chip-${m.terminal}`).h(26).px(8).gap(6).rounded(99).bg(t.surface)
+              .border_1().border_color(m.last_error ? t.blocked : t.border)
               .items_center().cursor_pointer().hover(s => s.bg(t.hover).border_color(t.input))
-              .tooltip(`${live?.spaceName ?? m.alias} · ${live?.app ?? "offline"} (${live?.status ?? "offline"}) — Click to focus terminal`)
+              .tooltip(`${live?.spaceName ?? m.alias} · ${live?.app ?? "offline"} (${live?.status ?? "offline"})${errTip} — Click to focus terminal`)
               .on_click(() => this.jumpToAgent(m.terminal))
               .child(this.agentIcon(live ?? { handle: m.alias }, t, 13))
               .child(div().text_size(11.5).font_medium().text_color(t.foreground).child(`@${m.alias}`))
               .child(this.statusGlyph(live?.status, t))
-              .when(noReply, el => el.child(div().text_size(10).text_color(t.working).child("no reply")));
+              .when(Boolean(m.last_error), el => el.child(div().text_size(10).text_color(t.blocked).child("failed")))
+              .when(!m.last_error && noReply, el => el.child(div().text_size(10).text_color(t.working).child("no reply")));
           }))
-          .when(this.confirmDelete === room.id, row => row
-            .child(h_flex().id("stage-del-ok").h(26).px(9).rounded(6).bg(t.blocked).items_center().cursor_pointer()
-              .text_size(11).font_semibold().text_color("#ffffff")
-              .on_click((_e, cx) => { cx.spawn(async cx => { await this.deleteRoomById(room.id, cx); }); }).child("Confirm delete"))
-            .child(h_flex().id("stage-del-no").h(26).px(8).rounded(6).bg(t.raised).items_center().cursor_pointer()
-              .text_size(11).text_color(t.muted)
-              .on_click((_e, cx) => { this.confirmDelete = null; cx.notify(); }).child("Cancel")))
-          .when(this.confirmDelete !== room.id, row => row
-            .child(div().id("stage-del").size(26).rounded(6).flex().items_center().justify_center().cursor_pointer()
-              .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.blocked))
-              .tooltip(`Delete #${room.id}`)
-              .on_click((_e, cx) => { this.confirmDelete = room.id; cx.notify(); })
-              .child(svg(ICON("x")).size(13))))))
+          .child(h_flex().id("stage-back-work").h(26).px(8).gap(4).rounded(6).bg(t.surface).border_1().border_color(t.border)
+            .items_center().cursor_pointer().text_size(11).text_color(t.muted)
+            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Back to terminals")
+            .on_click(() => run("layout.select", { stack: STAGE_STACK, child: WORK_CHILD }))
+            .child("Terminals"))
+          .child(div().id("stage-del").size(26).rounded(6).flex().items_center().justify_center().cursor_pointer()
+            .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.blocked))
+            .tooltip(`Delete #${room.id}`)
+            .on_click(() => this.openDeleteDialog(room))
+            .child(svg(ICON("x")).size(13)))))
       // Paused circuit-breaker banner
       .when(Boolean(room.paused), el => el.child(
         h_flex().px(20).py(8).gap(12).items_center().justify_between().bg(t.surface).border_b(1).border_color(t.border)
@@ -560,12 +644,12 @@ export default class HerdrChat extends View {
                 .flex().items_center().justify_center().text_size(20).font_bold().text_color("#ffffff").child("#"))
               .child(v_flex().gap(4).items_center()
                 .child(div().text_size(16).font_semibold().text_color(t.foreground).child(`Welcome to #${room.title || room.id}`))
-                .child(div().max_w(420).text_size(12.5).line_height(1.5).text_color(t.muted)
+                .child(div().max_w(440).text_size(12.5).line_height(1.5).text_color(t.muted)
                   .child("Mention any live Herdr agent with @ to start cross-project collaboration. Use ↑/↓ and Enter or Tab to pick agents.")))
               .when(agents.length > 0, box => box.child(
                 v_flex().mt(4).gap(8).items_center()
                   .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("LIVE AGENTS AVAILABLE NOW"))
-                  .child(h_flex().gap(6).flex_wrap().justify_center().max_w(560)
+                  .child(h_flex().gap(6).flex_wrap().justify_center().max_w(580)
                     .children(agents.slice(0, 8).map(agent =>
                       h_flex().id(`quick-${agent.terminal}`).h(28).px(10).gap(6).rounded(99).bg(t.surface).border_1().border_color(t.border)
                         .items_center().cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent))
@@ -581,8 +665,9 @@ export default class HerdrChat extends View {
             const isHuman = msg.from_type === "human";
             const liveSender = msg.from_terminal ? byTerminal.get(msg.from_terminal) : null;
             const senderLabel = isHuman ? "You" : `@${msg.from}`;
-            const hhmm = typeof msg.time === "string" ? msg.time.slice(11, 16) : "";
+            const hhmm = formatLocalTime(msg.time);
             const subTag = liveSender ? `${liveSender.app}${liveSender.spaceName ? ` · ${liveSender.spaceName}` : ""}` : msg.from_terminal;
+            const noMentionHint = isHuman && (!msg.mentions || msg.mentions.length === 0);
             return h_flex().id(`msg-${msg.seq}`).w_full().px(10).py(grouped ? 2 : 7).mt(grouped ? 0 : 6).gap(12).items_start().rounded(8)
               .hover(s => s.bg(t.surface))
               .child(grouped
@@ -604,6 +689,9 @@ export default class HerdrChat extends View {
                     .when(Boolean(subTag), el => el.child(
                       div().px(6).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(subTag),
                     ))
+                    .when(noMentionHint, el => el.child(
+                      div().px(6).py(1).rounded(4).bg(t.surface).text_size(10).text_color(t.dim).child("no @mention"),
+                    ))
                     .child(div().ml("auto").text_size(10.5).text_color(t.dim).child(hhmm)),
                 ))
                 .child(TextView.markdown(`md-${room.id}-${msg.seq}`, formatMessageMarkdown(msg.text))
@@ -612,18 +700,25 @@ export default class HerdrChat extends View {
                     if (url.startsWith("mention://")) this.jumpToAgent(url.slice("mention://".length));
                   })));
           }))))
-      // Bottom Centered Composer + Keyboard-Navigable @mention Picker
+      // Bottom Centered Composer + Keyboard-Navigable Sliding-Window @mention Picker
       .child(v_flex().w_full().flex_none().px(24).pb(16).pt(6)
         .child(v_flex().w_full().max_w(780).mx("auto").gap(8)
+          .when(Boolean(latestNotice) && !candidates.length, el => el.child(
+            h_flex().px(12).py(6).rounded(8).bg(t.surface).border_1().border_color(t.border).gap(8).items_center()
+              .child(div().size(6).rounded(3).bg(t.working))
+              .child(div().text_size(11.5).text_color(t.muted).child(latestNotice.text)),
+          ))
           .when(candidates.length > 0, el => el.child(
             v_flex().w_full().p(6).gap(2).rounded(10).bg(t.popover).border_1().border_color(t.input)
               .child(h_flex().px(8).py(4).items_center().justify_between()
                 .child(div().text_size(10.5).font_semibold().text_color(t.dim)
-                  .child(allMatches.length > candidates.length
-                    ? `Mention live agent (${candidates.length} of ${allMatches.length} — type to filter)`
-                    : `Mention live agent (${allMatches.length})`))
+                  .child(`Live agents · ${this.mentionIndex + 1} / ${candidates.length}`))
                 .child(div().text_size(10).text_color(t.dim).child("↑↓ move · ↵ / Tab insert · Esc close")))
-              .children(candidates.map((agent, idx) => {
+              .when(pickerWindow.above > 0, box => box.child(
+                div().px(10).py(2).text_size(10).text_color(t.dim).child(`↑ ${pickerWindow.above} more above`),
+              ))
+              .children(pickerWindow.items.map((agent, offset) => {
+                const idx = pickerWindow.start + offset;
                 const active = idx === this.mentionIndex;
                 const showSpace = Boolean(agent.spaceName) && agent.spaceName.toLowerCase() !== agent.handle.toLowerCase();
                 return h_flex().id(`ac-${agent.terminal}`).h(34).px(8).gap(9).rounded(7).items_center().cursor_pointer()
@@ -639,11 +734,13 @@ export default class HerdrChat extends View {
                   .child(h_flex().ml("auto").gap(6).items_center()
                     .child(div().text_size(11).text_color(t.dim).child(`${agent.app} · ${agent.status}`))
                     .child(this.statusGlyph(agent.status, t)));
-              })),
+              }))
+              .when(pickerWindow.below > 0, box => box.child(
+                div().px(10).py(2).text_size(10).text_color(t.dim).child(`↓ ${pickerWindow.below} more below`),
+              )),
           ))
           .child(v_flex().id("chat-composer-card").w_full().p(10).gap(8).rounded(12).bg(t.surface).border_1()
             .border_color(this.composerFocused ? t.accent : t.border)
-            .on_click(() => this.composer?.focus())
             .child(Input.new(this.composer).w_full().h(28).px(4).text_size(13).text_color(t.foreground)
               .token(ctx => h_flex().px(6).py(1).rounded(5).bg(t.selected).border_1().border_color(t.accent)
                 .items_center().text_size(12).font_semibold().text_color(t.accent).child(ctx.token.label || ctx.token.text)))
@@ -667,6 +764,7 @@ export default class HerdrChat extends View {
 
   render(cx) {
     const t = theme();
+    if (this.dialogSpec) return this.renderDeleteDialog(t);
     return this.sidebarMode ? this.renderSidebar(t, cx) : this.renderStage(t, cx);
   }
 }

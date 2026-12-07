@@ -63,12 +63,22 @@ test("discovers live agents dynamically with zero registration and handles remot
     makeTerminal({ address: "t-shell", status: null, labels: { where: "cc / 2" } }), // plain shell ignored
   ]);
   expect(agents.map(a => [a.terminal, a.handle, a.app])).toEqual([
+    ["mac-mini/t4", "mac-mini/vps", "codex"],
     ["t1", "cc", "codex"],
     ["t2", "site", "claude"],
     ["t3", "tools", "grok"],
-    ["mac-mini/t4", "mac-mini/vps", "codex"],
   ]);
-  expect(agents[2]!.aliases).toContain("grok");
+  expect(agents[3]!.aliases).toContain("grok");
+
+  // Same (space, app) collision disambiguates BOTH deterministically regardless of input order.
+  const dup = discoverLiveAgents([
+    makeTerminal({ address: "t1jp", status: { app: "codex", state: "idle" }, labels: { where: "app / 2" } }),
+    makeTerminal({ address: "t1jn", status: { app: "codex", state: "idle" }, labels: { where: "app / 1" } }),
+  ]);
+  expect(dup.map(a => [a.terminal, a.handle])).toEqual([
+    ["t1jn", "app-t1jn"],
+    ["t1jp", "app-t1jp"],
+  ]);
 });
 
 test("routes explicit @mentions to idle/done live agents, queues busy ones, mirrors hc doc, and never self-triggers", () => withTempHome(home => {

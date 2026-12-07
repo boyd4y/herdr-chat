@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  filterMentionCandidates, formatMessageMarkdown, liveAgentsFromTerminals,
-  memberNoReplyHint, mentionQueryAtCursor, stepIndex, unreadCount,
+  filterMentionCandidates, formatLocalTime, formatMessageMarkdown, liveAgentsFromTerminals,
+  memberNoReplyHint, mentionQueryAtCursor, stepIndex, unreadCount, visibleWindow,
 } from "../desktop/mods/herdr-chat/model.js";
 
 test("liveAgentsFromTerminals discovers running agents without registration", () => {
@@ -51,4 +51,25 @@ test("filterMentionCandidates ranks ready agents first and stepIndex wraps clean
   assert.equal(stepIndex(0, -1, 3), 2);
   assert.equal(stepIndex(2, 1, 3), 0);
   assert.equal(stepIndex(0, 1, 0), 0);
+});
+
+test("liveAgentsFromTerminals disambiguates colliding (space, app) deterministically regardless of input order", () => {
+  const a = { address: "t1jp", state: "live", status: "idle", program: { key: "codex", agent: true }, labels: { where: "app / 2" } };
+  const b = { address: "t1jn", state: "live", status: "idle", program: { key: "codex", agent: true }, labels: { where: "app / 1" } };
+  assert.deepEqual(
+    liveAgentsFromTerminals([a, b]).map(x => [x.terminal, x.handle]),
+    [["t1jn", "app-t1jn"], ["t1jp", "app-t1jp"]],
+  );
+  assert.deepEqual(
+    liveAgentsFromTerminals([b, a]).map(x => [x.terminal, x.handle]),
+    [["t1jn", "app-t1jn"], ["t1jp", "app-t1jp"]],
+  );
+});
+
+test("visibleWindow keeps selected index in view and formatLocalTime formats valid ISO strings", () => {
+  const items = Array.from({ length: 13 }, (_, i) => `a${i}`);
+  assert.deepEqual(visibleWindow(items, 0, 7), { start: 0, end: 7, items: items.slice(0, 7), above: 0, below: 6 });
+  assert.deepEqual(visibleWindow(items, 6, 7), { start: 3, end: 10, items: items.slice(3, 10), above: 3, below: 3 });
+  assert.deepEqual(visibleWindow(items, 12, 7), { start: 6, end: 13, items: items.slice(6, 13), above: 6, below: 0 });
+  assert.match(formatLocalTime("2026-12-07T05:15:54.916Z"), /^\d{2}:\d{2}$/);
 });
