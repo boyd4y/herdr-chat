@@ -2,7 +2,7 @@
 // - props.sidebar === true: Virtual Spaces (ROOMS) section in the left sidebar.
 // - default: Full-stage Group Chat canvas (zero redundant agent rail).
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { Button, Input, InputState, ScrollHandle, TextView, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import { checking, exec, focused, layout, props, run, setShared, shared, spaces, terminals, theme, watchFolder } from "herdr";
 import { chatArgv, formatMessageMarkdown, liveAgentsFromTerminals, memberNoReplyHint, mentionQueryAtCursor, unreadCount } from "./model.js";
@@ -241,10 +241,10 @@ export default class HerdrChat extends View {
     const activeId = shared("herdr-chat.room");
     const showingChat = isChatActive();
 
-    return v_flex().size_full().py(6).px(6).gap(3)
-      .child(h_flex().px(6).py(2).items_center().justify_between().flex_none()
-        .child(div().text_size(10).font_semibold().text_color(t.dim).child("ROOMS"))
-        .child(div().id("chat-new-toggle").px(6).py(1).rounded(4).text_size(11).text_color(t.muted).cursor_pointer()
+    return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
+      .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().flex_none().text_size(11.5).text_color(t.dim)
+        .child("Rooms")
+        .child(div().id("chat-new-toggle").size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
           .hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => {
             this.creating = !this.creating;
@@ -252,39 +252,39 @@ export default class HerdrChat extends View {
             if (this.creating) this.newRoomInput?.focus();
             cx.notify();
           })
-          .child(this.creating ? "×" : "+")))
+          .child(svg("mods/workspace-chrome/plus.svg").size(14))))
       .when(this.creating, el => el.child(
-        h_flex().px(4).py(2).gap(4).items_center().flex_none()
+        h_flex().px(10).pb(6).gap(4).items_center().flex_none()
           .child(Input.new(this.newRoomInput).flex_1().min_w(0).h(26).px(8).rounded(6)
-            .bg(t.surface).border(1).border_color(t.accent).text_size(11.5).text_color(t.foreground))
+            .bg(t.surface).border(1).border_color(t.accent).text_size(12).text_color(t.foreground))
           .child(Button.new().id("chat-new-submit").h(26).px(8).rounded(6).bg(t.accent)
             .text_size(11).font_semibold().text_color(t.background)
             .on_click((_e, cx) => { cx.spawn(async cx => { await this.submitNewRoom(cx); }); })
             .child("Add")),
       ))
       .when(Boolean(this.error), el => el.child(
-        div().px(8).py(2).text_size(10.5).text_color(t.blocked).child(this.error),
+        div().px(12).pb(4).text_size(10.5).text_color(t.blocked).child(this.error),
       ))
-      .child(v_flex().flex_1().min_h(0).overflow_y_scroll().gap(2)
+      .child(v_flex().flex_1().min_h(0).px(8).pb(6).overflow_y_scroll().gap(1)
         .when(!this.rooms.length && !this.creating, el => el.child(
-          div().px(8).py(4).text_size(11).text_color(t.dim).child("No rooms yet (+ to create)"),
+          div().px(8).py(4).text_size(11.5).text_color(t.dim).child("No rooms yet"),
         ))
         .children(this.rooms.map(room => {
           const selected = showingChat && room.id === activeId;
           const unread = unreadCount(room);
-          return h_flex().id(`chat-room-${room.id}`).px(8).py(5).gap(7).rounded(6).items_center().cursor_pointer()
+          return h_flex().id(`chat-room-${room.id}`).h(30).px(8).gap(9).rounded(6).items_center().cursor_pointer()
             .bg(selected ? t.selected : t.chrome)
             .hover(s => s.bg(selected ? t.selected : t.hover))
             .on_click((_e, cx) => this.openRoom(room.id, cx))
             .child(div().size(18).flex_none().rounded(5).bg(selected ? t.accent : t.raised)
-              .flex().items_center().justify_center().text_size(10.5).font_semibold()
+              .flex().items_center().justify_center().text_size(10.5).font_bold()
               .text_color(selected ? t.background : t.muted).child("#"))
-            .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium()
-              .text_color(selected ? t.foreground : t.muted).child(room.title || room.id))
-            .when(room.paused, row => row.child(div().text_size(9.5).text_color(t.blocked).child("paused")))
+            .child(div().flex_1().min_w(0).truncate().text_size(13)
+              .text_color(selected ? t.foreground : t.foreground).child(room.title || room.id))
+            .when(room.paused, row => row.child(div().text_size(10).text_color(t.blocked).child("paused")))
             .when(unread > 0 && !selected, row => row.child(
               div().px(5).h(16).rounded(8).bg(t.accent).flex().items_center()
-                .text_size(9.5).font_semibold().text_color(t.background).child(String(unread)),
+                .text_size(10).font_semibold().text_color(t.background).child(String(unread)),
             ));
         })));
   }
