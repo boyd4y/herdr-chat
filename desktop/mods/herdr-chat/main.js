@@ -391,19 +391,6 @@ export default class HerdrChat extends View {
     cx.notify();
   }
 
-  triggerAtPicker(cx) {
-    if (!this.composer) return;
-    const current = this.composer.value();
-    const prefix = current.length > 0 && !/\s$/.test(current) ? " @" : "@";
-    this.composer.replace(prefix);
-    this.draft = this.composer.value();
-    const sel = this.composer.selected_range();
-    this.mentionHit = mentionQueryAtCursor(this.draft, sel.end);
-    this.mentionIndex = 0;
-    this.composer.focus();
-    cx.notify();
-  }
-
   async sendMessage(cx) {
     const roomId = this.activeRoom?.id ?? shared("herdr-chat.room");
     const text = composeMessageWithFiles(this.composer?.value() ?? "", this.attachedFiles);
@@ -864,26 +851,30 @@ export default class HerdrChat extends View {
                 div().px(10).py(10).text_size(12).text_color(t.dim)
                   .child(`No live agent matching "@${this.mentionHit.query}"`),
               ))
-              .when(candidates.length > 0, box => box.child(
-                v_flex().id("chat-mention-list").w_full().max_h(252).overflow_y_scrollbar().track_scroll(this.pickerScroll).gap(2)
-                  .children(candidates.map((agent, idx) => {
-                    const active = idx === this.mentionIndex;
-                    const title = agent.displayName || `@${agent.handle}`;
-                    return h_flex().id(`ac-${agent.terminal}`).h(34).flex_none().px(8).gap(8).rounded(7).items_center().cursor_pointer()
-                      .bg(active ? t.selected : t.popover)
-                      .hover(s => s.bg(active ? t.selected : t.hover))
-                      .on_click((_e, cx) => this.insertMention(agent, cx))
-                      .child(div().w(2).h(16).flex_none().rounded(1).bg(active ? t.accent : t.popover))
-                      .child(this.agentIcon(agent, t, 15))
-                      .when(Boolean(agent.spaceName), row => row.child(
-                        div().px(6).py(1).flex_none().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(agent.spaceName),
-                      ))
-                      .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(title))
-                      .child(h_flex().flex_none().gap(7).items_center()
-                        .child(div().text_size(11).text_color(t.dim).child(`@${agent.handle}`))
-                        .child(this.statusGlyph(agent.status, t)));
-                  })),
-              )),
+              .when(candidates.length > 0, box => {
+                const listH = Math.min(252, candidates.length * 34 + Math.max(0, candidates.length - 1) * 2);
+                return box.child(
+                  div().w_full().h(listH).relative()
+                    .child(v_flex().id("chat-mention-list").absolute().inset_0().overflow_y_scrollbar().mode("always").track_scroll(this.pickerScroll).gap(2)
+                      .children(candidates.map((agent, idx) => {
+                        const active = idx === this.mentionIndex;
+                        const title = agent.displayName || `@${agent.handle}`;
+                        return h_flex().id(`ac-${agent.terminal}`).h(34).flex_none().px(8).gap(8).rounded(7).items_center().cursor_pointer()
+                          .bg(active ? t.selected : t.popover)
+                          .hover(s => s.bg(active ? t.selected : t.hover))
+                          .on_click((_e, cx) => this.insertMention(agent, cx))
+                          .child(div().w(2).h(16).flex_none().rounded(1).bg(active ? t.accent : t.popover))
+                          .child(this.agentIcon(agent, t, 15))
+                          .when(Boolean(agent.spaceName), row => row.child(
+                            div().px(6).py(1).flex_none().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(agent.spaceName),
+                          ))
+                          .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(title))
+                          .child(h_flex().flex_none().gap(7).items_center()
+                            .child(div().text_size(11).text_color(t.dim).child(`@${agent.handle}`))
+                            .child(this.statusGlyph(agent.status, t)));
+                      }))),
+                );
+              }),
           ))
           .child(v_flex().w_full().gap(6)
             .child(h_flex().id("chat-composer-card").w_full().h(44).px(8).gap(8).items_center().rounded(11).bg(t.surface)
@@ -893,12 +884,6 @@ export default class HerdrChat extends View {
                 .tooltip("Attach files (or drag & drop files onto chat)")
                 .on_click((_e, cx) => { cx.spawn(async cx => { await this.attachFromPicker(cx); }); })
                 .child(svg(ICON("files")).size(14)))
-              .child(h_flex().id("chat-at-btn").size(28).flex_none().rounded(7).items_center().justify_center().cursor_pointer()
-                .text_size(14).font_semibold().text_color(t.muted)
-                .hover(s => s.bg(t.hover).text_color(t.foreground))
-                .tooltip("Mention a live agent (@)")
-                .on_click((_e, cx) => this.triggerAtPicker(cx))
-                .child("@"))
               .child(Input.new(this.composer).flex_1().min_w(0).h(26).text_size(13).text_color(t.foreground)
                 .token(ctx => h_flex()
                   .h(Math.max(18, Math.round((ctx.line_height || 20) - 2)))
