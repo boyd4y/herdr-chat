@@ -20,8 +20,9 @@ test("liveAgentsFromTerminals discovers running agents without registration", ()
   ]);
 });
 
-test("mentionQueryAtCursor detects active @queries and ignores email addresses", () => {
+test("mentionQueryAtCursor detects active @queries including Chinese and ignores email addresses", () => {
   assert.deepEqual(mentionQueryAtCursor("hello @si", 9), { query: "si", range: { start: 6, end: 9 } });
+  assert.deepEqual(mentionQueryAtCursor("看看 @研究", 6), { query: "研究", range: { start: 3, end: 6 } });
   assert.deepEqual(mentionQueryAtCursor("@", 1), { query: "", range: { start: 0, end: 1 } });
   assert.equal(mentionQueryAtCursor("user@example", 12), null);
   assert.equal(mentionQueryAtCursor("plain text", 10), null);
@@ -139,6 +140,7 @@ test("liveAgentsFromHerdr aligns displayName and order with Herdr Agents panel a
     ],
   );
   assert.deepEqual(filterMentionCandidates(merged, "研究").map(a => a.terminal), ["t1jp"]);
+  assert.deepEqual(filterMentionCandidates(merged, "ot").map(a => a.terminal), ["t1ks"]);
   assert.equal(isImagePath("/tmp/a.png"), true);
   assert.equal(isImagePath("/tmp/a.txt"), false);
 });

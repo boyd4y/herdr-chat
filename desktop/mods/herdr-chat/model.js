@@ -158,21 +158,64 @@ export function liveAgentsFromHerdr(terminalList, agentList = [], spaceList = []
     .sort((a, b) => a.panelOrder - b.panelOrder);
 }
 
-/** Filters live agents for the @mention picker while preserving Herdr Agents panel order. */
+function fuzzyScore(haystack, query) {
+  const text = String(haystack || "").toLowerCase();
+  if (!text) return -1;
+  if (text.startsWith(query)) return 0;
+  if (text.includes(query)) return 1;
+  let qi = 0;
+  for (let i = 0; i < text.length && qi < query.length; i++) {
+    if (text[i] === query[qi]) qi++;
+  }
+  return qi === query.length ? 2 : -1;
+}
+
+/**
+ * Filters and ranks live agents for the @mention picker:
+ * - Empty query preserves Herdr Agents panel order.
+ * - Non-empty query supports Unicode/Chinese, substring, and fuzzy subsequence search
+ *   across title, space, @handle, app, and terminal ID.
+ */
 export function filterMentionCandidates(agents, query = "", limit = Infinity) {
   const q = String(query || "").trim().toLowerCase();
-  const hasOrder = (agents ?? []).some(a => typeof a.panelOrder === "number");
-  const rank = st => st === "idle" || st === "done" ? 0 : st === "working" ? 1 : st === "blocked" ? 2 : 3;
-  const filtered = (agents ?? []).filter(a => !q ||
-    (a.displayName ?? "").toLowerCase().includes(q) ||
-    a.handle.toLowerCase().includes(q) ||
-    a.app.toLowerCase().includes(q) ||
-    (a.spaceName ?? "").toLowerCase().includes(q) ||
-    a.terminal.toLowerCase().includes(q));
-  const sorted = hasOrder
-    ? filtered.slice().sort((a, b) => (a.panelOrder ?? 9999) - (b.panelOrder ?? 9999))
-    : filtered.slice().sort((a, b) => rank(a.status) - rank(b.status) || a.handle.localeCompare(b.handle));
-  return Number.isFinite(limit) ? sorted.slice(0, limit) : sorted;
+  const list = agents ?? [];
+  const hasOrder = list.some(a => typeof a.panelOrder === "number");
+  const statusRank = st => st === "idle" || st === "done" ? 0 : st === "working" ? 1 : st === "blocked" ? 2 : 3;
+
+  if (!q) {
+    const sorted = hasOrder
+      ? list.slice().sort((a, b) => (a.panelOrder ?? 9999) - (b.panelOrder ?? 9999))
+      : list.slice().sort((a, b) => statusRank(a.status) - statusRank(b.status) || a.handle.localeCompare(b.handle));
+    return Number.isFinite(limit) ? sorted.slice(0, limit) : sorted;
+  }
+
+  const scored = [];
+  for (const a of list) {
+    const fields = [
+      a.displayName,
+      a.spaceName,
+      a.handle,
+      a.app,
+      a.terminal,
+      `${a.spaceName ?? ""} ${a.displayName ?? ""} ${a.handle} ${a.app}`,
+    ];
+    let best = -1;
+    for (const f of fields) {
+      const s = fuzzyScore(f, q);
+      if (s !== -1 && (best === -1 || s < best)) best = s;
+      if (best === 0) break;
+    }
+    if (best !== -1) scored.push({ agent: a, score: best });
+  }
+
+  scored.sort((x, y) =>
+    x.score - y.score ||
+    (hasOrder
+      ? (x.agent.panelOrder ?? 9999) - (y.agent.panelOrder ?? 9999)
+      : statusRank(x.agent.status) - statusRank(y.agent.status) || x.agent.handle.localeCompare(y.agent.handle)),
+  );
+  const out = scored.map(s => s.agent);
+  return Number.isFinite(limit) ? out.slice(0, limit) : out;
 }
 
 export function stepIndex(current, delta, length) {
@@ -279,7 +322,7 @@ export function unreadCount(room) {
 export function mentionQueryAtCursor(text, caretOffset) {
   if (typeof text !== "string" || typeof caretOffset !== "number" || caretOffset < 1) return null;
   const before = text.slice(0, caretOffset);
-  const match = /(?:^|[^A-Za-z0-9_])@([A-Za-z0-9._/-]{0,32})$/.exec(before);
+  const match = /(?:^|[^\p{L}\p{N}_])@([^\s@]{0,32})$/u.exec(before);
   if (!match) return null;
   const query = match[1] ?? "";
   const start = caretOffset - query.length - 1;

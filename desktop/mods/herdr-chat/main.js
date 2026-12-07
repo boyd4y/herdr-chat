@@ -13,7 +13,7 @@ import {
   activeMemberSignals, chatArgv, composeMessageWithFiles, fileBaseName,
   filterMentionCandidates, formatLocalTime, formatMessageMarkdown, isImagePath,
   liveAgentsFromHerdr, memberNoReplyHint, mentionQueryAtCursor,
-  mergeAttachedFiles, stepIndex, unreadCount, visibleWindow,
+  mergeAttachedFiles, stepIndex, unreadCount,
 } from "./model.js";
 
 const STAGE_STACK = "stage";
@@ -99,6 +99,7 @@ export default class HerdrChat extends View {
       });
     } else {
       this.scroll = ScrollHandle.new();
+      this.pickerScroll = ScrollHandle.new();
       this.composer = InputState.new({ placeholder: "Message room… type @ to mention a live agent" });
       this.composer.on("change", (_e, cx) => {
         this.draft = this.composer.value();
@@ -106,6 +107,7 @@ export default class HerdrChat extends View {
         const nextHit = mentionQueryAtCursor(this.draft, sel.end);
         if (!nextHit || nextHit.query !== this.mentionHit?.query) {
           this.mentionIndex = 0;
+          if (nextHit) this.pickerScroll?.scroll_to_item(0);
         }
         this.mentionHit = nextHit;
         cx.notify();
@@ -141,6 +143,7 @@ export default class HerdrChat extends View {
     this.composer?.release?.();
     this.newRoomInput?.release?.();
     this.scroll?.release?.();
+    this.pickerScroll?.release?.();
   }
 
   liveAgents() {
@@ -609,7 +612,6 @@ export default class HerdrChat extends View {
     if (candidates.length > 0 && this.mentionIndex >= candidates.length) {
       this.mentionIndex = candidates.length - 1;
     }
-    const pickerWindow = visibleWindow(candidates, this.mentionIndex, 7);
 
     if (!room) {
       return v_flex().size_full().items_center().justify_center().gap(10).bg(t.background)
@@ -631,12 +633,14 @@ export default class HerdrChat extends View {
         if (this.mentionHit && candidates.length > 0) {
           if (k === "down" || (k === "n" && e.modifiers.control) || (k === "j" && e.modifiers.control)) {
             this.mentionIndex = stepIndex(this.mentionIndex, 1, candidates.length);
+            this.pickerScroll?.scroll_to_item(this.mentionIndex);
             cx.stop_propagation();
             cx.notify();
             return;
           }
           if (k === "up" || (k === "p" && e.modifiers.control) || (k === "k" && e.modifiers.control)) {
             this.mentionIndex = stepIndex(this.mentionIndex, -1, candidates.length);
+            this.pickerScroll?.scroll_to_item(this.mentionIndex);
             cx.stop_propagation();
             cx.notify();
             return;
@@ -644,6 +648,7 @@ export default class HerdrChat extends View {
           if (k === "tab") {
             if (e.modifiers.shift) {
               this.mentionIndex = stepIndex(this.mentionIndex, -1, candidates.length);
+              this.pickerScroll?.scroll_to_item(this.mentionIndex);
             } else {
               const picked = candidates[this.mentionIndex];
               if (picked) this.insertMention(picked, cx);
@@ -659,6 +664,12 @@ export default class HerdrChat extends View {
             cx.notify();
             return;
           }
+        } else if (this.mentionHit && k === "escape") {
+          this.mentionHit = null;
+          this.mentionIndex = 0;
+          cx.stop_propagation();
+          cx.notify();
+          return;
         }
         if ((e.modifiers.platform || e.modifiers.control) && e.modifiers.shift && k === "v") {
           cx.stop_propagation();
@@ -817,7 +828,7 @@ export default class HerdrChat extends View {
       // Bottom Centered Composer + Keyboard-Navigable Sliding-Window @mention Picker
       .child(v_flex().w_full().flex_none().px(24).pb(16).pt(6)
         .child(v_flex().w_full().max_w(780).mx("auto").gap(8)
-          .when(Boolean(latestNotice || this.composerHint) && !candidates.length, el => el.child(
+          .when(Boolean(latestNotice || this.composerHint) && !this.mentionHit, el => el.child(
             h_flex().px(12).py(6).rounded(8).bg(t.surface).border_1().border_color(t.border).gap(8).items_center()
               .child(div().size(6).rounded(3).bg(t.working))
               .child(div().flex_1().text_size(11.5).text_color(t.muted).child(this.composerHint || latestNotice.text))
@@ -826,7 +837,7 @@ export default class HerdrChat extends View {
                   .on_click((_e, cx) => { this.composerHint = null; cx.notify(); }).child("×"),
               )),
           ))
-          .when(this.attachedFiles.length > 0 && !candidates.length, el => el.child(
+          .when(this.attachedFiles.length > 0 && !this.mentionHit, el => el.child(
             h_flex().w_full().gap(6).flex_wrap().items_center()
               .children(this.attachedFiles.map((filePath, idx) =>
                 h_flex().id(`att-${idx}`).h(26).pl(8).pr(5).gap(6).rounded(7).bg(t.surface).border_1().border_color(t.border)
@@ -841,35 +852,37 @@ export default class HerdrChat extends View {
                     .child(svg(ICON("x")).size(10))),
               )),
           ))
-          .when(candidates.length > 0, el => el.child(
-            v_flex().w_full().p(6).gap(2).rounded(10).bg(t.popover).border_1().border_color(t.input)
-              .child(h_flex().px(8).py(4).items_center().justify_between()
+          .when(Boolean(this.mentionHit), el => el.child(
+            v_flex().w_full().p(6).gap(4).rounded(10).bg(t.popover).border_1().border_color(t.input)
+              .child(h_flex().px(8).py(3).items_center().justify_between().flex_none()
                 .child(div().text_size(10.5).font_semibold().text_color(t.dim)
-                  .child(`Live agents · ${this.mentionIndex + 1} / ${candidates.length}`))
-                .child(div().text_size(10).text_color(t.dim).child("↑↓ move · ↵ / Tab insert · Esc close")))
-              .when(pickerWindow.above > 0, box => box.child(
-                div().px(10).py(2).text_size(10).text_color(t.dim).child(`↑ ${pickerWindow.above} more above`),
+                  .child(this.mentionHit.query
+                    ? `Search "@${this.mentionHit.query}" · ${candidates.length ? `${this.mentionIndex + 1} / ${candidates.length}` : "0 matches"}`
+                    : `Live agents · ${candidates.length ? `${this.mentionIndex + 1} / ${candidates.length}` : "0"} · type to search`))
+                .child(div().text_size(10).text_color(t.dim).child("Scroll / ↑↓ · ↵ / Tab insert · Esc")))
+              .when(candidates.length === 0, box => box.child(
+                div().px(10).py(10).text_size(12).text_color(t.dim)
+                  .child(`No live agent matching "@${this.mentionHit.query}"`),
               ))
-              .children(pickerWindow.items.map((agent, offset) => {
-                const idx = pickerWindow.start + offset;
-                const active = idx === this.mentionIndex;
-                const title = agent.displayName || `@${agent.handle}`;
-                return h_flex().id(`ac-${agent.terminal}`).h(34).px(8).gap(8).rounded(7).items_center().cursor_pointer()
-                  .bg(active ? t.selected : t.popover)
-                  .hover(s => s.bg(active ? t.selected : t.hover))
-                  .on_click((_e, cx) => this.insertMention(agent, cx))
-                  .child(div().w(2).h(16).flex_none().rounded(1).bg(active ? t.accent : t.popover))
-                  .child(this.agentIcon(agent, t, 15))
-                  .when(Boolean(agent.spaceName), row => row.child(
-                    div().px(6).py(1).flex_none().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(agent.spaceName),
-                  ))
-                  .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(title))
-                  .child(h_flex().flex_none().gap(7).items_center()
-                    .child(div().text_size(11).text_color(t.dim).child(`@${agent.handle}`))
-                    .child(this.statusGlyph(agent.status, t)));
-              }))
-              .when(pickerWindow.below > 0, box => box.child(
-                div().px(10).py(2).text_size(10).text_color(t.dim).child(`↓ ${pickerWindow.below} more below`),
+              .when(candidates.length > 0, box => box.child(
+                v_flex().id("chat-mention-list").w_full().max_h(252).overflow_y_scrollbar().track_scroll(this.pickerScroll).gap(2)
+                  .children(candidates.map((agent, idx) => {
+                    const active = idx === this.mentionIndex;
+                    const title = agent.displayName || `@${agent.handle}`;
+                    return h_flex().id(`ac-${agent.terminal}`).h(34).flex_none().px(8).gap(8).rounded(7).items_center().cursor_pointer()
+                      .bg(active ? t.selected : t.popover)
+                      .hover(s => s.bg(active ? t.selected : t.hover))
+                      .on_click((_e, cx) => this.insertMention(agent, cx))
+                      .child(div().w(2).h(16).flex_none().rounded(1).bg(active ? t.accent : t.popover))
+                      .child(this.agentIcon(agent, t, 15))
+                      .when(Boolean(agent.spaceName), row => row.child(
+                        div().px(6).py(1).flex_none().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(agent.spaceName),
+                      ))
+                      .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(title))
+                      .child(h_flex().flex_none().gap(7).items_center()
+                        .child(div().text_size(11).text_color(t.dim).child(`@${agent.handle}`))
+                        .child(this.statusGlyph(agent.status, t)));
+                  })),
               )),
           ))
           .child(v_flex().w_full().gap(6)
