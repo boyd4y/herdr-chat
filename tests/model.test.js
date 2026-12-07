@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  activeMemberSignals, composeMessageWithFiles, fileBaseName,
   filterMentionCandidates, formatLocalTime, formatMessageMarkdown, liveAgentsFromTerminals,
-  memberNoReplyHint, mentionQueryAtCursor, stepIndex, unreadCount, visibleWindow,
+  memberNoReplyHint, mentionQueryAtCursor, mergeAttachedFiles, stepIndex, unreadCount, visibleWindow,
 } from "../desktop/mods/herdr-chat/model.js";
 
 test("liveAgentsFromTerminals discovers running agents without registration", () => {
@@ -72,4 +73,34 @@ test("visibleWindow keeps selected index in view and formatLocalTime formats val
   assert.deepEqual(visibleWindow(items, 6, 7), { start: 3, end: 10, items: items.slice(3, 10), above: 3, below: 3 });
   assert.deepEqual(visibleWindow(items, 12, 7), { start: 6, end: 13, items: items.slice(6, 13), above: 6, below: 0 });
   assert.match(formatLocalTime("2026-12-07T05:15:54.916Z"), /^\d{2}:\d{2}$/);
+});
+
+test("file attachment helpers deduplicate paths and format messages cleanly", () => {
+  assert.equal(fileBaseName("/tmp/demo/shot.png"), "shot.png");
+  assert.deepEqual(mergeAttachedFiles(["/a/1.txt"], ["/a/1.txt", "/b/2.png"]), ["/a/1.txt", "/b/2.png"]);
+  assert.equal(
+    composeMessageWithFiles("@site check this", ["/a/1.txt", "/b/2.png"]),
+    "@site check this\n\nFiles:\n- /a/1.txt\n- /b/2.png",
+  );
+  assert.equal(composeMessageWithFiles("", ["/a/1.txt"]), "Files:\n- /a/1.txt");
+});
+
+test("activeMemberSignals reports live working, blocked, and queued members", () => {
+  const room = {
+    last_seq: 5,
+    members: {
+      t1: { terminal: "t1", alias: "gcp-grok", last_read_seq: 5, pending_reply: { seq: 5 } },
+      t2: { terminal: "t2", alias: "cc", last_read_seq: 5, pending_reply: { seq: 5 } },
+      t3: { terminal: "t3", alias: "site", last_read_seq: 3, pending_reply: null },
+    },
+  };
+  const live = new Map([
+    ["t1", { terminal: "t1", handle: "gcp-grok", status: "working" }],
+    ["t2", { terminal: "t2", handle: "cc", status: "blocked" }],
+    ["t3", { terminal: "t3", handle: "site", status: "working" }],
+  ]);
+  assert.deepEqual(
+    activeMemberSignals(room, live).map(s => [s.kind, s.alias]),
+    [["working", "gcp-grok"], ["blocked", "cc"], ["queued", "site"]],
+  );
 });

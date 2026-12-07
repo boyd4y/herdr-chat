@@ -217,7 +217,15 @@ async function cmdPost(args: string[]): Promise<number> {
   }
 
   const result = appendMessage(roomId, { text, from, fromType, fromTerminal, home });
-  const woke = await wakeDaemon(home);
+  let woke = await wakeDaemon(home);
+  if (!woke && result.message.mentions.length > 0 && !p.flags.has("no-route")) {
+    try {
+      await startDaemon(home);
+      woke = await wakeDaemon(home);
+    } catch {
+      // Fall back to one-shot synchronous routing if daemon could not start.
+    }
+  }
   if (!woke && result.message.mentions.length > 0 && !p.flags.has("no-route")) {
     try {
       routeRoom(roomId, realHcClient(), { home, syncDoc: true });

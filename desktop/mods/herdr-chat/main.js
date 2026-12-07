@@ -7,12 +7,13 @@ import { View, div, image, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import {
   checking, closeOverlay, exec, focused, layout, openOverlay,
-  props, run, setShared, shared, spaces, terminals, theme, watchFolder,
+  pickFiles, props, run, setShared, shared, spaces, terminals, theme, watchFolder,
 } from "herdr";
 import {
-  chatArgv, filterMentionCandidates, formatLocalTime, formatMessageMarkdown,
+  activeMemberSignals, chatArgv, composeMessageWithFiles, fileBaseName,
+  filterMentionCandidates, formatLocalTime, formatMessageMarkdown,
   liveAgentsFromTerminals, memberNoReplyHint, mentionQueryAtCursor,
-  stepIndex, unreadCount, visibleWindow,
+  mergeAttachedFiles, stepIndex, unreadCount, visibleWindow,
 } from "./model.js";
 
 const STAGE_STACK = "stage";
@@ -78,6 +79,9 @@ export default class HerdrChat extends View {
     this.mentionIndex = 0;
     this.composerFocused = false;
     this.draft = "";
+    this.attachedFiles = [];
+    this.composerHint = null;
+    this.daemonOffline = false;
     this.chatHomePath = null;
     this.watchPending = null;
     this.lastSpaceId = spaces().find(s => s.active)?.id ?? null;
@@ -108,6 +112,10 @@ export default class HerdrChat extends View {
       });
       this.composer.on("focus", (_e, cx) => { this.composerFocused = true; cx.notify(); });
       this.composer.on("blur", (_e, cx) => { this.composerFocused = false; cx.notify(); });
+      this.composer.on("paste_other", (_e, cx) => {
+        this.composerHint = "Use the file button or drag & drop files onto chat to attach images/files.";
+        cx.notify();
+      });
       this.composer.on("submit", (_e, cx) => {
         const candidates = this.currentCandidates();
         if (this.mentionHit && candidates.length > 0) {
@@ -145,12 +153,58 @@ export default class HerdrChat extends View {
     try {
       const homeOut = await exec("/bin/sh", ["-c", 'printf "%s" "${HERDR_CHAT_HOME:-$HOME/.herdr-chat}"']);
       this.chatHomePath = homeOut.stdout?.trim() || null;
+      if (!this.sidebarMode) {
+        await this.ensureDaemon(cx);
+      }
       await this.refresh(cx);
       if (this.chatHomePath && !this.closed) this.startWatch(cx);
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err);
       if (!this.closed) cx.notify();
     }
+  }
+
+  async ensureDaemon(cx) {
+    try {
+      const st = JSON.parse(await runChatCli(["daemon", "status", "--json"]));
+      if (st?.state === "running") {
+        this.daemonOffline = false;
+        return;
+      }
+      await runChatCli(["daemon", "start", "--json"]);
+      this.daemonOffline = false;
+    } catch {
+      this.daemonOffline = true;
+    }
+    if (!this.closed) cx.notify();
+  }
+
+  async attachFromPicker(cx) {
+    try {
+      const chosen = await pickFiles({ prompt: "Attach", multiple: true });
+      if (chosen?.length) {
+        this.attachedFiles = mergeAttachedFiles(this.attachedFiles, chosen);
+        this.composerHint = null;
+        this.composer?.focus();
+        if (!this.closed) cx.notify();
+      }
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : String(err);
+      if (!this.closed) cx.notify();
+    }
+  }
+
+  attachPaths(paths, cx) {
+    if (!paths?.length) return;
+    this.attachedFiles = mergeAttachedFiles(this.attachedFiles, paths);
+    this.composerHint = null;
+    this.composer?.focus();
+    cx.notify();
+  }
+
+  removeAttachedFile(path, cx) {
+    this.attachedFiles = this.attachedFiles.filter(p => p !== path);
+    cx.notify();
   }
 
   startWatch(cx) {
@@ -330,17 +384,20 @@ export default class HerdrChat extends View {
 
   async sendMessage(cx) {
     const roomId = this.activeRoom?.id ?? shared("herdr-chat.room");
-    const text = (this.composer?.value() ?? "").trim();
+    const text = composeMessageWithFiles(this.composer?.value() ?? "", this.attachedFiles);
     if (!roomId || !text || this.busy) return;
     this.busy = true;
     this.mentionHit = null;
     this.mentionIndex = 0;
+    this.composerHint = null;
     this.error = null;
     cx.notify();
     try {
       await runChatCli(["post", "--human", "--json", "--", roomId, text]);
       this.composer.set_value("");
       this.draft = "";
+      this.attachedFiles = [];
+      this.daemonOffline = false;
       bumpChatRev();
       await this.refresh(cx);
       this.composer.focus();
@@ -544,10 +601,12 @@ export default class HerdrChat extends View {
     }
 
     const members = Object.values(room.members ?? {});
-    const canSend = this.draft.trim().length > 0 && !this.busy;
+    const signals = activeMemberSignals(room, byTerminal);
+    const canSend = (this.draft.trim().length > 0 || this.attachedFiles.length > 0) && !this.busy;
     const latestNotice = (room.notices ?? []).find(n => n.seq === room.last_seq) ?? null;
 
     return v_flex().id("chat-stage-root").track_focus(this.handle).size_full().bg(t.background)
+      .on_drop((e, cx) => this.attachPaths(e?.paths, cx))
       .on_key_down((e, cx) => {
         const k = e.key;
         if (this.mentionHit && candidates.length > 0) {
@@ -617,11 +676,20 @@ export default class HerdrChat extends View {
               .when(Boolean(m.last_error), el => el.child(div().text_size(10).text_color(t.blocked).child("failed")))
               .when(!m.last_error && noReply, el => el.child(div().text_size(10).text_color(t.working).child("no reply")));
           }))
-          .child(h_flex().id("stage-back-work").h(26).px(8).gap(4).rounded(6).bg(t.surface).border_1().border_color(t.border)
+          .when(this.daemonOffline, el => el.child(
+            h_flex().id("stage-daemon-start").h(26).px(8).gap(5).rounded(6).bg(t.surface).border_1().border_color(t.working)
+              .items_center().cursor_pointer().text_size(11).text_color(t.working)
+              .hover(s => s.bg(t.hover))
+              .tooltip("Background router daemon is offline. Click to start.")
+              .on_click((_e, cx) => { cx.spawn(async cx => { await this.ensureDaemon(cx); }); })
+              .child("Start daemon"),
+          ))
+          .child(h_flex().id("stage-back-work").h(26).px(8).gap(5).rounded(6).bg(t.surface).border_1().border_color(t.border)
             .items_center().cursor_pointer().text_size(11).text_color(t.muted)
             .hover(s => s.bg(t.hover).text_color(t.foreground))
             .tooltip("Back to terminals")
             .on_click(() => run("layout.select", { stack: STAGE_STACK, child: WORK_CHILD }))
+            .child(svg(ICON("terminal")).size(12))
             .child("Terminals"))
           .child(div().id("stage-del").size(26).rounded(6).flex().items_center().justify_center().cursor_pointer()
             .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.blocked))
@@ -705,14 +773,46 @@ export default class HerdrChat extends View {
                   .on_link_click(url => {
                     if (url.startsWith("mention://")) this.jumpToAgent(url.slice("mention://".length));
                   })));
-          }))))
+          }))
+          .when(signals.length > 0, list => list.child(
+            h_flex().w_full().px(10).pt(10).pb(2).gap(8).flex_wrap().items_center()
+              .children(signals.map(sig =>
+                h_flex().id(`sig-${sig.terminal}`).h(26).px(10).gap(6).rounded(99).bg(t.surface)
+                  .border_1().border_color(sig.kind === "blocked" ? t.blocked : t.border)
+                  .items_center().cursor_pointer().hover(s => s.bg(t.hover))
+                  .tooltip("Click to inspect agent terminal")
+                  .on_click(() => this.jumpToAgent(sig.terminal))
+                  .child(sig.kind === "working"
+                    ? svg(ICON("spinner")).size(12).flex_none().text_color(t.working).spin(900)
+                    : div().size(7).flex_none().rounded(4).bg(sig.kind === "blocked" ? t.blocked : t.working))
+                  .child(this.agentIcon(sig.agent, t, 13))
+                  .child(div().text_size(11.5).text_color(sig.kind === "blocked" ? t.blocked : t.muted).child(sig.label)),
+              )),
+          ))))
       // Bottom Centered Composer + Keyboard-Navigable Sliding-Window @mention Picker
       .child(v_flex().w_full().flex_none().px(24).pb(16).pt(6)
         .child(v_flex().w_full().max_w(780).mx("auto").gap(8)
-          .when(Boolean(latestNotice) && !candidates.length, el => el.child(
+          .when(Boolean(latestNotice || this.composerHint) && !candidates.length, el => el.child(
             h_flex().px(12).py(6).rounded(8).bg(t.surface).border_1().border_color(t.border).gap(8).items_center()
               .child(div().size(6).rounded(3).bg(t.working))
-              .child(div().text_size(11.5).text_color(t.muted).child(latestNotice.text)),
+              .child(div().flex_1().text_size(11.5).text_color(t.muted).child(this.composerHint || latestNotice.text))
+              .when(Boolean(this.composerHint), row => row.child(
+                div().id("chat-hint-close").px(4).cursor_pointer().text_size(11).text_color(t.dim)
+                  .on_click((_e, cx) => { this.composerHint = null; cx.notify(); }).child("×"),
+              )),
+          ))
+          .when(this.attachedFiles.length > 0 && !candidates.length, el => el.child(
+            h_flex().w_full().gap(6).flex_wrap().items_center()
+              .children(this.attachedFiles.map((filePath, idx) =>
+                h_flex().id(`att-${idx}`).h(26).pl(8).pr(5).gap(6).rounded(7).bg(t.surface).border_1().border_color(t.border)
+                  .items_center().tooltip(filePath)
+                  .child(svg(ICON("file-text")).size(12).flex_none().text_color(t.muted))
+                  .child(div().max_w(220).truncate().text_size(11.5).text_color(t.foreground).child(fileBaseName(filePath)))
+                  .child(div().id(`att-rm-${idx}`).size(18).rounded(4).flex().items_center().justify_center().cursor_pointer()
+                    .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.blocked))
+                    .on_click((_e, cx) => this.removeAttachedFile(filePath, cx))
+                    .child(svg(ICON("x")).size(10))),
+              )),
           ))
           .when(candidates.length > 0, el => el.child(
             v_flex().w_full().p(6).gap(2).rounded(10).bg(t.popover).border_1().border_color(t.input)
@@ -748,6 +848,11 @@ export default class HerdrChat extends View {
           .child(v_flex().w_full().gap(6)
             .child(h_flex().id("chat-composer-card").w_full().h(44).px(8).gap(8).items_center().rounded(11).bg(t.surface)
               .border_1().border_color(this.composerFocused ? t.input : t.border)
+              .child(h_flex().id("chat-attach-btn").size(28).flex_none().rounded(7).items_center().justify_center().cursor_pointer()
+                .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Attach files (or drag & drop files onto chat)")
+                .on_click((_e, cx) => { cx.spawn(async cx => { await this.attachFromPicker(cx); }); })
+                .child(svg(ICON("files")).size(14)))
               .child(h_flex().id("chat-at-btn").size(28).flex_none().rounded(7).items_center().justify_center().cursor_pointer()
                 .text_size(14).font_semibold().text_color(t.muted)
                 .hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -770,7 +875,7 @@ export default class HerdrChat extends View {
                 .on_click((_e, cx) => { if (canSend) cx.spawn(async cx => { await this.sendMessage(cx); }); })
                 .child(this.busy ? "Sending…" : "Send")))
             .child(h_flex().px(6).items_center().justify_between().text_size(10.5).text_color(t.dim)
-              .child("Only explicit @mentions wake agents · ↑↓ move · ↵ / Tab insert")
+              .child("Only explicit @mentions wake agents · ↑↓ move · ↵ / Tab insert · Drag files to attach")
               .child("Alt+↑↓ switch room")))));
   }
 

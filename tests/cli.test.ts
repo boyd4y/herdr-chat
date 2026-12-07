@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { tuiFilterAgents, tuiMentionQuery } from "../src/tui.ts";
 
 test("CLI room create/ls/post/read/archive works end-to-end with isolated HERDR_CHAT_HOME", () => {
   const home = mkdtempSync(join(tmpdir(), "herdr-chat-cli-"));
@@ -21,8 +22,12 @@ test("CLI room create/ls/post/read/archive works end-to-end with isolated HERDR_
     expect(posted.seq).toBe(1);
     expect(posted.mentions).toEqual(["grok", "site"]);
 
+    const postedDash = JSON.parse(run("post", "--human", "--no-route", "--json", "--", "general", "-- leading dash message"));
+    expect(postedDash.seq).toBe(2);
+    expect(postedDash.text).toBe("-- leading dash message");
+
     const read = JSON.parse(run("read", "general", "--json"));
-    expect(read.messages).toHaveLength(1);
+    expect(read.messages).toHaveLength(2);
     expect(read.messages[0].text).toBe("Hello @grok and @site");
 
     const rooms = JSON.parse(run("room", "ls", "--json"));
@@ -38,4 +43,15 @@ test("CLI room create/ls/post/read/archive works end-to-end with isolated HERDR_
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("TUI mention helpers detect active @queries and rank ready agents first", () => {
+  expect(tuiMentionQuery("hi @gr")).toEqual({ query: "gr", start: 3 });
+  expect(tuiMentionQuery("@")).toEqual({ query: "", start: 0 });
+  expect(tuiMentionQuery("a@b.com")).toBeNull();
+  const list = tuiFilterAgents([
+    { terminal: "t2", handle: "site", aliases: ["site"], app: "claude", status: "working", spaceName: "site", spaceId: null, machine: null, cwd: "", turn: 1, statusMs: null },
+    { terminal: "t1", handle: "gcp-grok", aliases: ["gcp-grok"], app: "grok", status: "idle", spaceName: "gcp", spaceId: null, machine: null, cwd: "", turn: 1, statusMs: null },
+  ], "");
+  expect(list.map(a => a.handle)).toEqual(["gcp-grok", "site"]);
 });

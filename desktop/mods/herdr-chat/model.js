@@ -122,6 +122,59 @@ export function formatLocalTime(iso) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+/** Returns short file basename for display on attached file chips. */
+export function fileBaseName(path) {
+  const clean = String(path || "").replace(/\/+$/, "");
+  return clean.split("/").pop() || clean;
+}
+
+/** Appends deduplicated file paths to an existing attachment list. */
+export function mergeAttachedFiles(existing, incoming) {
+  const seen = new Set(existing ?? []);
+  const out = [...(existing ?? [])];
+  for (const raw of incoming ?? []) {
+    const p = String(raw || "").trim();
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+  }
+  return out;
+}
+
+/** Formats outgoing message text with optional attached file paths. */
+export function composeMessageWithFiles(text, files) {
+  const body = String(text || "").trim();
+  const list = (files ?? []).map(f => String(f || "").trim()).filter(Boolean);
+  if (!list.length) return body;
+  const block = `Files:\n${list.map(p => `- ${p}`).join("\n")}`;
+  return body ? `${body}\n\n${block}` : block;
+}
+
+/**
+ * Computes live typing/working/blocked/queued signals for room members
+ * directly from room metadata + reactive terminals().
+ */
+export function activeMemberSignals(room, byTerminal) {
+  if (!room?.members) return [];
+  const signals = [];
+  for (const m of Object.values(room.members)) {
+    const live = byTerminal.get(m.terminal);
+    if (!live) continue;
+    const pending = Boolean(m.pending_reply);
+    const hasUnread = (room.last_seq ?? 0) > (m.last_read_seq ?? 0);
+    if (pending && live.status === "working") {
+      signals.push({ kind: "working", alias: m.alias, terminal: m.terminal, agent: live, label: `@${m.alias} is working…` });
+    } else if (pending && live.status === "blocked") {
+      signals.push({ kind: "blocked", alias: m.alias, terminal: m.terminal, agent: live, label: `@${m.alias} needs input` });
+    } else if (hasUnread && live.status === "working") {
+      signals.push({ kind: "queued", alias: m.alias, terminal: m.terminal, agent: live, label: `@${m.alias} queued (working)` });
+    } else if (hasUnread && live.status === "blocked") {
+      signals.push({ kind: "blocked", alias: m.alias, terminal: m.terminal, agent: live, label: `@${m.alias} needs input` });
+    }
+  }
+  return signals;
+}
+
 export function unreadCount(room) {
   if (!room) return 0;
   return Math.max(0, (room.last_seq ?? 0) - (room.human_read_seq ?? 0));
