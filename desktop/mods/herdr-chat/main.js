@@ -855,8 +855,8 @@ export default class HerdrChat extends View {
                 const listH = Math.min(252, candidates.length * 34 + Math.max(0, candidates.length - 1) * 2);
                 const scrollable = candidates.length * 34 + Math.max(0, candidates.length - 1) * 2 > listH;
                 return box.child(
-                  v_flex().w_full().h(listH).relative()
-                    .child(v_flex().id("chat-mention-list").size_full().overflow_y_scroll().track_scroll(this.pickerScroll).gap(2)
+                  div().w_full().h(listH).flex_none().relative()
+                    .child(v_flex().id("chat-mention-list").absolute().inset_0().overflow_y_scroll().track_scroll(this.pickerScroll).gap(2)
                       .when(scrollable, el => el.pr(10))
                       .children(candidates.map((agent, idx) => {
                         const active = idx === this.mentionIndex;
@@ -875,7 +875,7 @@ export default class HerdrChat extends View {
                             .child(div().text_size(11).text_color(t.dim).child(`@${agent.handle}`))
                             .child(this.statusGlyph(agent.status, t)));
                       })))
-                    .when(scrollable, el => el.child(Scrollbar.vertical("chat-mention-list").mode("always").absolute().inset_0())),
+                    .when(scrollable, el => el.child(Scrollbar.vertical("chat-mention-list").viewport_from_layout().mode("always").absolute().inset_0())),
                 );
               }),
           ))
