@@ -95,7 +95,7 @@ export default class HerdrChat extends View {
       });
     } else {
       this.scroll = ScrollHandle.new();
-      this.composer = InputState.new({ placeholder: "Message room… type @ to pick a live agent (↑↓ navigate, ↵ select/send)" });
+      this.composer = InputState.new({ placeholder: "Message room… type @ to mention a live agent" });
       this.composer.on("change", (_e, cx) => {
         this.draft = this.composer.value();
         const sel = this.composer.selected_range();
@@ -745,27 +745,33 @@ export default class HerdrChat extends View {
                 div().px(10).py(2).text_size(10).text_color(t.dim).child(`↓ ${pickerWindow.below} more below`),
               )),
           ))
-          .child(v_flex().id("chat-composer-card").w_full().p(10).gap(8).rounded(12).bg(t.surface).border_1()
-            .border_color(this.composerFocused ? t.accent : t.border)
-            .child(Input.new(this.composer).w_full().h(28).px(4).text_size(13).text_color(t.foreground)
-              .token(ctx => h_flex().px(6).py(1).rounded(5).bg(t.selected).border_1().border_color(t.accent)
-                .items_center().text_size(12).font_semibold().text_color(t.accent).child(ctx.token.label || ctx.token.text)))
-            .child(h_flex().items_center().justify_between().pt(2)
-              .child(h_flex().gap(6).items_center()
-                .child(h_flex().id("chat-at-btn").h(24).px(8).gap(4).rounded(6).bg(t.raised).border_1().border_color(t.border)
-                  .items_center().cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-                  .text_size(11.5).font_semibold().text_color(t.muted)
-                  .tooltip("Pick a live agent to @mention")
-                  .on_click((_e, cx) => this.triggerAtPicker(cx))
-                  .child("@ Mention"))
-                .child(div().text_size(10.5).text_color(t.dim).child("Only explicit @mentions wake agents · Alt+↑↓ switch room")))
-              .child(h_flex().id("chat-send").h(26).px(12).rounded(7).items_center().cursor_pointer()
-                .bg(canSend ? t.solid : t.raised)
-                .text_size(11.5).font_semibold()
-                .text_color(canSend ? t.solid_foreground : t.dim)
+          .child(v_flex().w_full().gap(6)
+            .child(h_flex().id("chat-composer-card").w_full().h(44).px(8).gap(8).items_center().rounded(11).bg(t.surface)
+              .border_1().border_color(this.composerFocused ? t.input : t.border)
+              .child(h_flex().id("chat-at-btn").size(28).flex_none().rounded(7).items_center().justify_center().cursor_pointer()
+                .text_size(14).font_semibold().text_color(t.muted)
+                .hover(s => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Mention a live agent (@)")
+                .on_click((_e, cx) => this.triggerAtPicker(cx))
+                .child("@"))
+              .child(Input.new(this.composer).flex_1().min_w(0).h(26).text_size(13).text_color(t.foreground)
+                .token(ctx => h_flex()
+                  .h(Math.max(18, Math.round((ctx.line_height || 20) - 2)))
+                  .px(6).rounded(5).items_center()
+                  .bg(ctx.selected ? t.accent : t.selected)
+                  .text_size(12).font_medium()
+                  .text_color(ctx.selected ? "#ffffff" : t.accent)
+                  .child(ctx.token.label || ctx.token.text)))
+              .child(h_flex().id("chat-send").h(28).px(12).flex_none().rounded(7).items_center().cursor_pointer()
+                .bg(canSend ? t.accent : t.raised)
+                .text_size(12).font_medium()
+                .text_color(canSend ? "#ffffff" : t.dim)
                 .when(canSend, el => el.hover(s => s.opacity(0.9)))
                 .on_click((_e, cx) => { if (canSend) cx.spawn(async cx => { await this.sendMessage(cx); }); })
-                .child(this.busy ? "Sending…" : "Send ↵"))))));
+                .child(this.busy ? "Sending…" : "Send")))
+            .child(h_flex().px(6).items_center().justify_between().text_size(10.5).text_color(t.dim)
+              .child("Only explicit @mentions wake agents · ↑↓ move · ↵ / Tab insert")
+              .child("Alt+↑↓ switch room")))));
   }
 
   render(cx) {
