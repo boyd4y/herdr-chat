@@ -105,6 +105,11 @@ export async function startDaemon(home = chatHome()): Promise<{ state: "running"
   if (current.state === "running" && current.pid) {
     return { state: "running", pid: current.pid, action: "running" };
   }
+  const stale = readDaemonInfo(home);
+  if (stale && processAlive(stale.pid)) {
+    try { process.kill(stale.pid, "SIGTERM"); } catch { /* ignore */ }
+    await Bun.sleep(150);
+  }
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const cliEntry = fileURLToPath(new URL("./cli.ts", import.meta.url));
   const child = spawn(process.execPath, [cliEntry, "daemon", "_serve"], {
@@ -139,6 +144,12 @@ export async function serveDaemon(home = chatHome(), hc: HcClient = realHcClient
   const runPass = () => {
     debounceTimer = undefined;
     if (stopping) return;
+    const owner = readDaemonInfo(home);
+    if (owner && owner.token !== token) {
+      logDaemon("daemon.superseded", { owner_pid: owner.pid }, home);
+      shutdown();
+      return;
+    }
     if (running) {
       queued = true;
       return;

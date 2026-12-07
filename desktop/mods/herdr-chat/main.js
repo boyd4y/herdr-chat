@@ -206,6 +206,9 @@ export default class HerdrChat extends View {
   }
 
   openRoom(roomId, cx) {
+    this.lastSpaceId = spaces().find(s => s.active)?.id ?? this.lastSpaceId;
+    const term = focused()?.terminal ?? null;
+    if (term) this.lastFocusedTerminal = term;
     setShared("herdr-chat.room", roomId);
     run("layout.select", { stack: STAGE_STACK, child: CHAT_CHILD });
     cx.notify();
@@ -439,14 +442,17 @@ export default class HerdrChat extends View {
   renderSidebar(t, cx) {
     this.syncRevision(cx);
 
-    // Auto-switch back to work stage whenever user selects a native Space or Agent in the sidebar.
+    // Auto-switch back to work stage when user switches Space via Picker/hotkey or focuses another Agent.
+    // Never overwrite lastFocusedTerminal with null (composer focus clears terminal focus).
     const currentSpace = spaces().find(s => s.active)?.id ?? null;
     const currentTerm = focused()?.terminal ?? null;
-    if (isChatActive() && ((currentSpace && currentSpace !== this.lastSpaceId) || (currentTerm && currentTerm !== this.lastFocusedTerminal))) {
+    const spaceChanged = Boolean(currentSpace && this.lastSpaceId && currentSpace !== this.lastSpaceId);
+    const termChanged = Boolean(currentTerm && this.lastFocusedTerminal && currentTerm !== this.lastFocusedTerminal);
+    if (isChatActive() && (spaceChanged || termChanged)) {
       run("layout.select", { stack: STAGE_STACK, child: WORK_CHILD });
     }
-    this.lastSpaceId = currentSpace;
-    this.lastFocusedTerminal = currentTerm;
+    if (currentSpace) this.lastSpaceId = currentSpace;
+    if (currentTerm) this.lastFocusedTerminal = currentTerm;
 
     const activeId = shared("herdr-chat.room");
     const showingChat = isChatActive();

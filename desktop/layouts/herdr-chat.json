@@ -16,7 +16,7 @@
       "children": [
         { "id": "brand", "type": "block", "content": { "mod": "workspace-chrome" }, "size": { "px": 46 }, "window_drag": true },
         { "id": "chat-rooms", "type": "block", "content": { "mod": "herdr-chat", "props": { "sidebar": true } }, "size": { "px": 150 } },
-        { "id": "spaces", "type": "block", "content": { "mod": "spaces" }, "size": { "weight": 1 } },
+        { "id": "spaces", "type": "block", "content": { "mod": "herdr-chat-spaces" }, "size": { "weight": 1 } },
         { "id": "agents", "type": "block", "content": { "mod": "herdr-team-agents", "props": { "defaultSort": "grouped" } }, "size": { "weight": 1 } },
         { "id": "sidebar-footer", "type": "block", "content": { "mod": "workspace-chrome", "props": { "footer": true } }, "size": { "px": 69 } }
       ]

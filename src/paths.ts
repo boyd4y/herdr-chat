@@ -92,3 +92,41 @@ export function withFileLock<T>(lockFile: string, action: () => T, timeoutMs = 1
 export function withRoomLock<T>(roomId: string, action: () => T, home = chatHome()): T {
   return withFileLock(join(locksDir(home), `room-${roomId}.lock`), action);
 }
+
+/** Non-blocking file lock for outer dispatch serialization (never blocks room reads/writes). */
+export function tryWithFileLock<T>(lockFile: string, action: () => T): { acquired: true; value: T } | { acquired: false } {
+  mkdirSync(dirname(lockFile), { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockFile, "wx", 0o600);
+      try { writeFileSync(fd, String(process.pid)); }
+      finally { closeSync(fd); }
+      try {
+        return { acquired: true, value: action() };
+      } finally {
+        try { unlinkSync(lockFile); } catch { /* ignore */ }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      try {
+        const owner = Number(readFileSync(lockFile, "utf8").trim());
+        if (!Number.isSafeInteger(owner) || owner < 1 || !processAlive(owner)) {
+          try { unlinkSync(lockFile); } catch { /* raced */ }
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      return { acquired: false };
+    }
+  }
+  return { acquired: false };
+}
+
+export function tryWithDispatchLock<T>(
+  roomId: string,
+  action: () => T,
+  home = chatHome(),
+): { acquired: true; value: T } | { acquired: false } {
+  return tryWithFileLock(join(locksDir(home), `dispatch-${roomId}.lock`), action);
+}

@@ -1,6 +1,6 @@
 import { acceptsChatDelivery, discoverLiveAgents, resolveMention } from "./discovery.ts";
 import { HcError, type HcClient } from "./hc.ts";
-import { chatHome, withRoomLock } from "./paths.ts";
+import { chatHome, tryWithDispatchLock, withRoomLock } from "./paths.ts";
 import { listRooms, loadRoom, readMessages, saveRoom } from "./store.ts";
 import type { ChatMessage, LiveAgent, RoomRecord } from "./types.ts";
 
@@ -117,6 +117,16 @@ export function routeRoom(
   options: { home?: string; now?: Date; agents?: LiveAgent[]; syncDoc?: boolean } = {},
 ): RouteOutcome[] {
   const home = options.home ?? chatHome();
+  const res = tryWithDispatchLock(roomId, () => routeRoomLocked(roomId, hc, options, home), home);
+  return res.acquired ? res.value : [];
+}
+
+function routeRoomLocked(
+  roomId: string,
+  hc: HcClient,
+  options: { home?: string; now?: Date; agents?: LiveAgent[]; syncDoc?: boolean },
+  home: string,
+): RouteOutcome[] {
   const now = options.now ?? new Date();
   const nowIso = now.toISOString();
   const agents = options.agents ?? discoverLiveAgents(hc.listTerminals());

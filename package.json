@@ -12,7 +12,7 @@
     "test:cli": "bun test tests/*.test.ts",
     "test:model": "node --test tests/*.test.js",
     "test": "bun run typecheck && bun run test:cli && bun run test:model",
-    "check": "herdr-app check desktop/mods/herdr-chat",
+    "check": "herdr-app check desktop/mods/herdr-chat && herdr-app check desktop/mods/herdr-chat-spaces",
     "install:cli": "node bin/install-cli.mjs",
     "install:desktop": "node bin/install-desktop.mjs"
   },

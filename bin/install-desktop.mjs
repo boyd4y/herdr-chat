@@ -17,18 +17,19 @@ function atomicCopy(src, dst) {
   }
 }
 
-const modSrc = join(repoRoot, "desktop", "mods", "herdr-chat");
-const modDst = join(appHome, "mods", "herdr-chat");
-mkdirSync(modDst, { recursive: true });
-for (const entry of readdirSync(modSrc, { withFileTypes: true })) {
-  if (!entry.isFile() || entry.name.endsWith(".d.ts")) continue;
-  atomicCopy(join(modSrc, entry.name), join(modDst, entry.name));
+for (const modName of ["herdr-chat", "herdr-chat-spaces"]) {
+  const modSrc = join(repoRoot, "desktop", "mods", modName);
+  const modDst = join(appHome, "mods", modName);
+  mkdirSync(modDst, { recursive: true });
+  for (const entry of readdirSync(modSrc, { withFileTypes: true })) {
+    if (!entry.isFile() || entry.name.endsWith(".d.ts")) continue;
+    atomicCopy(join(modSrc, entry.name), join(modDst, entry.name));
+  }
+  console.log(`Installed Desktop mod: ${modDst}`);
 }
 
 const layoutSrc = join(repoRoot, "desktop", "layouts", "herdr-chat.json");
 const layoutDst = join(appHome, "layouts", "herdr-chat.json");
 atomicCopy(layoutSrc, layoutDst);
-
-console.log(`Installed Desktop mod: ${modDst}`);
 console.log(`Installed Desktop layout: ${layoutDst}`);
 console.log("Switch to it when ready: herdr-app do layout.switch --name herdr-chat");
