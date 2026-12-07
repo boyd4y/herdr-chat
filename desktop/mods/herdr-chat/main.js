@@ -27,7 +27,7 @@ function isChatActive() {
 async function runChatCli(args) {
   const argv = chatArgv(args);
   const res = await exec(argv[0], argv.slice(1));
-  if (!res.ok) throw new Error((res.stderr || res.stdout || "herdr-chat failed").trim());
+  if (res.code !== 0) throw new Error((res.stderr || res.stdout || `herdr-chat exited with code ${res.code}`).trim());
   return res.stdout;
 }
 

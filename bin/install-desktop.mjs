@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readdirSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,18 +6,28 @@ import { fileURLToPath } from "node:url";
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const appHome = resolve(process.env.HERDR_APP_HOME || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "herdr-app"));
 
+function atomicCopy(src, dst) {
+  mkdirSync(dirname(dst), { recursive: true });
+  const tmp = join(dirname(dst), `.herdr-chat-${process.pid}-${Math.random().toString(36).slice(2, 7)}.tmp`);
+  try {
+    writeFileSync(tmp, readFileSync(src), { flag: "wx" });
+    renameSync(tmp, dst);
+  } finally {
+    try { unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
 const modSrc = join(repoRoot, "desktop", "mods", "herdr-chat");
 const modDst = join(appHome, "mods", "herdr-chat");
 mkdirSync(modDst, { recursive: true });
 for (const entry of readdirSync(modSrc, { withFileTypes: true })) {
   if (!entry.isFile() || entry.name.endsWith(".d.ts")) continue;
-  copyFileSync(join(modSrc, entry.name), join(modDst, entry.name));
+  atomicCopy(join(modSrc, entry.name), join(modDst, entry.name));
 }
 
 const layoutSrc = join(repoRoot, "desktop", "layouts", "herdr-chat.json");
 const layoutDst = join(appHome, "layouts", "herdr-chat.json");
-mkdirSync(dirname(layoutDst), { recursive: true });
-copyFileSync(layoutSrc, layoutDst);
+atomicCopy(layoutSrc, layoutDst);
 
 console.log(`Installed Desktop mod: ${modDst}`);
 console.log(`Installed Desktop layout: ${layoutDst}`);
