@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, watch } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { realHcClient, type HcClient } from "./hc.ts";
@@ -28,10 +29,31 @@ export function readDaemonInfo(home = chatHome()): DaemonInfo | null {
   }
 }
 
-async function daemonRequest(info: DaemonInfo, path: string, method = "POST"): Promise<Response> {
-  return fetch(`http://127.0.0.1:${info.port}${path}`, {
-    method,
-    headers: { authorization: `Bearer ${info.token}` },
+/** Direct loopback HTTP call using node:http so http_proxy/all_proxy never intercepts 127.0.0.1. */
+function daemonRequest(info: DaemonInfo, path: string, method = "POST", timeoutMs = 1500): Promise<{ ok: boolean; status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: "127.0.0.1",
+        port: info.port,
+        path,
+        method,
+        headers: { authorization: `Bearer ${info.token}` },
+        timeout: timeoutMs,
+      },
+      res => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", chunk => { body += chunk; });
+        res.on("end", () => {
+          const status = res.statusCode ?? 0;
+          resolve({ ok: status >= 200 && status < 300, status, body });
+        });
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error("Daemon request timed out")));
+    req.on("error", reject);
+    req.end();
   });
 }
 
@@ -214,7 +236,9 @@ export async function serveDaemon(home = chatHome(), hc: HcClient = realHcClient
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
 
-  syncRoomsIndexDoc(hc, home);
+  setTimeout(() => {
+    if (!stopping) syncRoomsIndexDoc(hc, home);
+  }, 10);
   connectHc();
   schedulePass();
   await exited;
