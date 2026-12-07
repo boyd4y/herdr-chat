@@ -6,13 +6,13 @@
 import { View, div, image, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, TextView, h_flex, v_flex } from "gpui-base";
 import {
-  checking, closeOverlay, exec, focused, layout, openOverlay,
-  pickFiles, props, run, setShared, shared, spaces, terminals, theme, watchFolder,
+  agents as herdrAgents, checking, closeOverlay, exec, focused, layout, openOverlay,
+  panes, pickFiles, props, run, setShared, shared, spaces, terminals, theme, watchFolder,
 } from "herdr";
 import {
   activeMemberSignals, chatArgv, composeMessageWithFiles, fileBaseName,
   filterMentionCandidates, formatLocalTime, formatMessageMarkdown, isImagePath,
-  liveAgentsFromTerminals, memberNoReplyHint, mentionQueryAtCursor,
+  liveAgentsFromHerdr, memberNoReplyHint, mentionQueryAtCursor,
   mergeAttachedFiles, stepIndex, unreadCount, visibleWindow,
 } from "./model.js";
 
@@ -143,9 +143,13 @@ export default class HerdrChat extends View {
     this.scroll?.release?.();
   }
 
+  liveAgents() {
+    return liveAgentsFromHerdr(terminals(), herdrAgents(), spaces(), panes());
+  }
+
   currentCandidates() {
     if (!this.mentionHit) return [];
-    return filterMentionCandidates(liveAgentsFromTerminals(terminals()), this.mentionHit.query);
+    return filterMentionCandidates(this.liveAgents(), this.mentionHit.query);
   }
 
   async bootstrap(cx) {
@@ -327,7 +331,7 @@ export default class HerdrChat extends View {
   }
 
   jumpToAgent(handleOrTerminal) {
-    const agents = liveAgentsFromTerminals(terminals());
+    const agents = this.liveAgents();
     const key = String(handleOrTerminal).replace(/^@+/, "").toLowerCase();
     const target = agents.find(a =>
       a.terminal.toLowerCase() === key ||
@@ -598,7 +602,7 @@ export default class HerdrChat extends View {
       this.loadingRoomId = selectedId;
       cx.spawn(async cx => { await this.refresh(cx); });
     }
-    const agents = liveAgentsFromTerminals(terminals());
+    const agents = this.liveAgents();
     const byTerminal = new Map(agents.map(a => [a.terminal, a]));
     const room = this.activeRoom;
     const candidates = this.mentionHit ? filterMentionCandidates(agents, this.mentionHit.query) : [];
@@ -747,9 +751,10 @@ export default class HerdrChat extends View {
                     .children(agents.slice(0, 8).map(agent =>
                       h_flex().id(`quick-${agent.terminal}`).h(28).px(10).gap(6).rounded(99).bg(t.surface).border_1().border_color(t.border)
                         .items_center().cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent))
+                        .tooltip(`${agent.spaceName ?? ""} · @${agent.handle}`)
                         .on_click((_e, cx) => this.insertMention(agent, cx))
                         .child(this.agentIcon(agent, t, 14))
-                        .child(div().text_size(12).font_medium().text_color(t.foreground).child(`@${agent.handle}`))
+                        .child(div().max_w(160).truncate().text_size(12).font_medium().text_color(t.foreground).child(agent.displayName || `@${agent.handle}`))
                         .child(this.statusGlyph(agent.status, t)),
                     ))),
               )),
@@ -848,19 +853,19 @@ export default class HerdrChat extends View {
               .children(pickerWindow.items.map((agent, offset) => {
                 const idx = pickerWindow.start + offset;
                 const active = idx === this.mentionIndex;
-                const showSpace = Boolean(agent.spaceName) && agent.spaceName.toLowerCase() !== agent.handle.toLowerCase();
-                return h_flex().id(`ac-${agent.terminal}`).h(34).px(8).gap(9).rounded(7).items_center().cursor_pointer()
+                const title = agent.displayName || `@${agent.handle}`;
+                return h_flex().id(`ac-${agent.terminal}`).h(34).px(8).gap(8).rounded(7).items_center().cursor_pointer()
                   .bg(active ? t.selected : t.popover)
                   .hover(s => s.bg(active ? t.selected : t.hover))
                   .on_click((_e, cx) => this.insertMention(agent, cx))
-                  .child(div().w(2).h(16).rounded(1).bg(active ? t.accent : t.popover))
+                  .child(div().w(2).h(16).flex_none().rounded(1).bg(active ? t.accent : t.popover))
                   .child(this.agentIcon(agent, t, 15))
-                  .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(`@${agent.handle}`))
-                  .when(showSpace, row => row.child(
-                    div().px(6).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(agent.spaceName),
+                  .when(Boolean(agent.spaceName), row => row.child(
+                    div().px(6).py(1).flex_none().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(agent.spaceName),
                   ))
-                  .child(h_flex().ml("auto").gap(6).items_center()
-                    .child(div().text_size(11).text_color(t.dim).child(`${agent.app} · ${agent.status}`))
+                  .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(title))
+                  .child(h_flex().flex_none().gap(7).items_center()
+                    .child(div().text_size(11).text_color(t.dim).child(`@${agent.handle}`))
                     .child(this.statusGlyph(agent.status, t)));
               }))
               .when(pickerWindow.below > 0, box => box.child(

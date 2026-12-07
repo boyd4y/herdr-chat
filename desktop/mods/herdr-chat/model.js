@@ -74,17 +74,104 @@ export function liveAgentsFromTerminals(list) {
   });
 }
 
-/** Filters and ranks live agents for the @mention picker (ready agents first). */
+// Same title-cleaning rule as Herdr's built-in Agents panel so names match 1:1.
+const CLEAN_TITLE_RE = /^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u;
+
+function cleanAgentTitle(s) {
+  return String(s ?? "").replace(CLEAN_TITLE_RE, "").trim();
+}
+
+function leadPanesByTab(paneList) {
+  const leads = new Map();
+  for (const p of paneList ?? []) {
+    if (!p?.terminal) continue;
+    const cur = leads.get(p.tab);
+    if (!cur || (!cur.program?.agent && (p.program?.agent || (!cur.focused && p.focused)))) {
+      leads.set(p.tab, p);
+    }
+  }
+  return leads;
+}
+
+function resolveTabTitle(tab, lead) {
+  const prog = lead?.program?.name;
+  const live = cleanAgentTitle(lead?.title);
+  const isPath = /^[~/]|^[A-Za-z]:\\/.test(String(lead?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const telling = Boolean(
+    live &&
+    live !== (lead?.terminal ?? lead?.address) &&
+    live !== prog &&
+    !isPath &&
+    !live.includes("@") &&
+    live.toLowerCase() !== lead?.program?.key,
+  );
+  return (tab?.name === prog || !tab?.named) && telling ? live : (tab?.name || live || prog || "");
+}
+
+/**
+ * Enriches live terminals with Herdr's reactive agents()/spaces()/panes() metadata
+ * so the @mention picker shows the exact same titles, spaces, and order as Herdr's Agents panel.
+ */
+export function liveAgentsFromHerdr(terminalList, agentList = [], spaceList = [], paneList = []) {
+  const base = liveAgentsFromTerminals(terminalList);
+  if (!agentList?.length) {
+    return base.map((a, idx) => ({ ...a, displayName: a.handle, panelOrder: idx }));
+  }
+
+  const tabs = new Map((spaceList ?? []).flatMap(s => s?.tabs ?? []).map(tab => [tab.id, tab]));
+  const leads = leadPanesByTab(paneList);
+  const tabCounts = new Map();
+  for (const a of agentList) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
+
+  const infoByAddr = new Map();
+  agentList.forEach((a, idx) => {
+    const tab = tabs.get(a.tab);
+    const many = (tabCounts.get(a.tab) ?? 0) > 1;
+    const rawLabel = tab
+      ? resolveTabTitle(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab))
+      : (cleanAgentTitle(a.title) || a.program?.name || "");
+    const cleanLabel = a.pane_name || (!/^\d+$/.test(rawLabel) ? rawLabel : null) || a.program?.name || a.space_name || a.address;
+    infoByAddr.set(a.address, {
+      displayName: cleanLabel,
+      spaceName: a.space_name || null,
+      program: a.program ?? null,
+      status: a.status ?? null,
+      panelOrder: idx,
+    });
+  });
+
+  return base
+    .map((item, idx) => {
+      const info = infoByAddr.get(item.terminal);
+      if (!info) {
+        return { ...item, displayName: item.handle, panelOrder: agentList.length + idx };
+      }
+      return {
+        ...item,
+        displayName: info.displayName,
+        spaceName: info.spaceName ?? item.spaceName,
+        program: info.program ?? item.program,
+        status: info.status ?? item.status,
+        panelOrder: info.panelOrder,
+      };
+    })
+    .sort((a, b) => a.panelOrder - b.panelOrder);
+}
+
+/** Filters live agents for the @mention picker while preserving Herdr Agents panel order. */
 export function filterMentionCandidates(agents, query = "", limit = Infinity) {
   const q = String(query || "").trim().toLowerCase();
+  const hasOrder = (agents ?? []).some(a => typeof a.panelOrder === "number");
   const rank = st => st === "idle" || st === "done" ? 0 : st === "working" ? 1 : st === "blocked" ? 2 : 3;
-  const sorted = (agents ?? [])
-    .filter(a => !q ||
-      a.handle.toLowerCase().includes(q) ||
-      a.app.toLowerCase().includes(q) ||
-      (a.spaceName ?? "").toLowerCase().includes(q) ||
-      a.terminal.toLowerCase().includes(q))
-    .sort((a, b) => rank(a.status) - rank(b.status) || a.handle.localeCompare(b.handle));
+  const filtered = (agents ?? []).filter(a => !q ||
+    (a.displayName ?? "").toLowerCase().includes(q) ||
+    a.handle.toLowerCase().includes(q) ||
+    a.app.toLowerCase().includes(q) ||
+    (a.spaceName ?? "").toLowerCase().includes(q) ||
+    a.terminal.toLowerCase().includes(q));
+  const sorted = hasOrder
+    ? filtered.slice().sort((a, b) => (a.panelOrder ?? 9999) - (b.panelOrder ?? 9999))
+    : filtered.slice().sort((a, b) => rank(a.status) - rank(b.status) || a.handle.localeCompare(b.handle));
   return Number.isFinite(limit) ? sorted.slice(0, limit) : sorted;
 }
 

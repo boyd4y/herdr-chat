@@ -2,7 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   activeMemberSignals, composeMessageWithFiles, fileBaseName,
-  filterMentionCandidates, formatLocalTime, formatMessageMarkdown, liveAgentsFromTerminals,
+  filterMentionCandidates, formatLocalTime, formatMessageMarkdown, isImagePath,
+  liveAgentsFromHerdr, liveAgentsFromTerminals,
   memberNoReplyHint, mentionQueryAtCursor, mergeAttachedFiles, stepIndex, unreadCount, visibleWindow,
 } from "../desktop/mods/herdr-chat/model.js";
 
@@ -103,4 +104,41 @@ test("activeMemberSignals reports live working, blocked, and queued members", ()
     activeMemberSignals(room, live).map(s => [s.kind, s.alias]),
     [["working", "gcp-grok"], ["blocked", "cc"], ["queued", "site"]],
   );
+});
+
+test("liveAgentsFromHerdr aligns displayName and order with Herdr Agents panel and filters by title", () => {
+  const terminals = [
+    { address: "t1ks", state: "live", status: "idle", program: { key: "grok", name: "Grok", agent: true }, labels: { where: "gcp / 2" } },
+    { address: "t1jn", state: "live", status: "done", program: { key: "codex", name: "Codex", agent: true }, labels: { where: "befun / 1" } },
+    { address: "t1jp", state: "live", status: "done", program: { key: "codex", name: "Codex", agent: true }, labels: { where: "befun / 2" } },
+  ];
+  const herdrAgents = [
+    { address: "t1jp", space_name: "befun", tab: "tb2", title: "⠋ 研究并新增分析报告引擎", status: "done", program: { key: "codex", name: "Codex" } },
+    { address: "t1jn", space_name: "befun", tab: "tb1", title: "befun-agent-chat", status: "done", program: { key: "codex", name: "Codex" } },
+    { address: "t1ks", space_name: "gcp", tab: "tb3", title: "OpenTeam as self-hosted", status: "idle", program: { key: "grok", name: "Grok" } },
+  ];
+  const spaces = [{
+    tabs: [
+      { id: "tb1", name: "1", named: false },
+      { id: "tb2", name: "2", named: false },
+      { id: "tb3", name: "Grok", named: true },
+    ],
+  }];
+  const panes = [
+    { tab: "tb1", terminal: "t1jn", title: "befun-agent-chat", program: { key: "codex", name: "Codex", agent: true } },
+    { tab: "tb2", terminal: "t1jp", title: "⠋ 研究并新增分析报告引擎", program: { key: "codex", name: "Codex", agent: true } },
+    { tab: "tb3", terminal: "t1ks", title: "OpenTeam as self-hosted", program: { key: "grok", name: "Grok", agent: true } },
+  ];
+  const merged = liveAgentsFromHerdr(terminals, herdrAgents, spaces, panes);
+  assert.deepEqual(
+    merged.map(a => [a.spaceName, a.displayName, a.handle]),
+    [
+      ["befun", "研究并新增分析报告引擎", "befun-t1jp"],
+      ["befun", "befun-agent-chat", "befun-t1jn"],
+      ["gcp", "OpenTeam as self-hosted", "gcp"],
+    ],
+  );
+  assert.deepEqual(filterMentionCandidates(merged, "研究").map(a => a.terminal), ["t1jp"]);
+  assert.equal(isImagePath("/tmp/a.png"), true);
+  assert.equal(isImagePath("/tmp/a.txt"), false);
 });
