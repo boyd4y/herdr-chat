@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  activeMemberSignals, applyRefreshPage, compactAge, findViewportBottomSeq, isNearBottom, measuredPrependDelta, mergeMessages, sameMessageGroup, scrollPinTop, shouldLoadOlder, sliceHistoryPage, unzoomPx, roomStatus, composeMessageWithFiles, roomLastActive, fileBaseName,
+  activeMemberSignals, applyRefreshPage, buildRoomConfigCliArgs, compactAge, filterVisibleAgents, findViewportBottomSeq, formatCommandArgv, isNearBottom, measuredPrependDelta, mergeMessages, sameMessageGroup, scrollPinTop, selectRoomNoticeBanner, selectableKnownAgents, shouldLoadOlder, sliceHistoryPage, unzoomPx, roomStatus, composeMessageWithFiles, roomLastActive, fileBaseName,
   filterMentionCandidates, formatLocalTime, formatMessageMarkdown, enterCandidateFor, enterNewlineEdit, failedDraftDisposition, settledRoomId, isImagePath,
   liveAgentsFromHerdr, liveAgentsFromTerminals,
-  memberNoReplyHint, mentionQueryAtCursor, mergeAttachedFiles, preserveLineBreaks, prioritizeRoomMembers, resolveComposerEnter, stepIndex, unreadCount, visibleWindow,
+  memberNoReplyHint, mentionQueryAtCursor, mergeAttachedFiles, preserveLineBreaks, prioritizeRoomMembers, resolveAgentOpenAction, resolveComposerEnter, stepIndex, unreadCount, visibleWindow,
 } from "../desktop/mods/herdr-chat/model.js";
 
 test("liveAgentsFromTerminals discovers running agents without registration", () => {
@@ -605,6 +605,50 @@ test("upward wheel momentum after prepend preserves compensation and folds the u
   assert.equal(scrollPinTop(1500, state.prependPin.oldOffsetY + 1800, 500), 1904 + 500 - 1);
 });
 
+test("filterVisibleAgents hides other rooms' built-in sessions and buildRoomConfigCliArgs validates room forms", () => {
+  const agents = [
+    { terminal: "t1", handle: "global", builtinRoom: null, builtinSession: null },
+    { terminal: "t2", handle: "mine-current", builtinRoom: "room-a", builtinSession: "sess-2" },
+    { terminal: "t3", handle: "mine-stale", builtinRoom: "room-a", builtinSession: "sess-1" },
+    { terminal: "t4", handle: "theirs", builtinRoom: "room-b", builtinSession: "sess-b" },
+  ];
+  assert.deepEqual(
+    filterVisibleAgents(agents, { id: "room-a", mode: "builtin", builtin_agent: { session_id: "sess-2" } }).map(a => a.terminal),
+    ["t1", "t2"],
+  );
+  assert.deepEqual(
+    filterVisibleAgents(agents, { id: "room-a", mode: "mention", builtin_agent: null }).map(a => a.terminal),
+    ["t1"],
+  );
+  assert.deepEqual(filterVisibleAgents(agents, null).map(a => a.terminal), ["t1"]);
+
+  assert.equal(buildRoomConfigCliArgs(false, { title: "   ", mode: "mention" }).ok, false);
+  assert.equal(buildRoomConfigCliArgs(false, { title: "Solo", mode: "builtin", agent: "" }).ok, false);
+
+  const created = buildRoomConfigCliArgs(false, { title: "Solo Dev", mode: "builtin", agent: "codex --full-auto", cwd: "/tmp/p" });
+  assert.equal(created.ok, true);
+  assert.equal(created.id, "solo-dev");
+  assert.deepEqual(created.args, ["room", "create", "solo-dev", "--title", "Solo Dev", "--mode", "builtin", "--agent", "codex --full-auto", "--cwd", "/tmp/p", "--json"]);
+
+  const edited = buildRoomConfigCliArgs(true, { id: "solo-dev", title: "Solo", mode: "mention" });
+  assert.equal(edited.ok, true);
+  assert.deepEqual(edited.args, ["room", "config", "solo-dev", "--title", "Solo", "--mode", "mention", "--json"]);
+
+  const restarted = buildRoomConfigCliArgs(true, { id: "solo-dev", title: "Solo", mode: "builtin", agent: "claude", cwd: "", restartAgent: true });
+  assert.deepEqual(restarted.args, ["room", "config", "solo-dev", "--title", "Solo", "--mode", "builtin", "--agent", "claude", "--cwd", "", "--restart-agent", "--json"]);
+
+  assert.equal(formatCommandArgv(["claude", "--model", "sonnet 4"]), 'claude --model "sonnet 4"');
+  assert.equal(formatCommandArgv(["codex"]), "codex");
+
+  const listed = selectableKnownAgents([
+    { key: "missing", name: "Missing", run: ["missing"], installed: false },
+    { key: "claude", name: "Claude Code", run: ["claude"], installed: true },
+    { key: "norun", name: "NoRun", run: [], installed: true },
+    { key: "cc-remote", name: "CC Remote", run: ["cc-remote-tui"], installed: true },
+  ]);
+  assert.deepEqual(listed.map(a => a.key), ["claude", "cc-remote", "missing"]);
+});
+
 test("isNearBottom and shouldLoadOlder decide auto-follow and upward scroll pagination", () => {
   const atBottom = { offset: { y: 950 }, content: { height: 1500 }, viewport: { height: 500 } };
   const scrolledUp = { offset: { y: 300 }, content: { height: 1500 }, viewport: { height: 500 } };
@@ -622,4 +666,117 @@ test("isNearBottom and shouldLoadOlder decide auto-follow and upward scroll pagi
   assert.equal(shouldLoadOlder(nearTop, 12, { hasMore: true, loading: true, pendingBottom: false }), false);
   assert.equal(shouldLoadOlder(nearTop, 12, { hasMore: true, loading: false, pendingBottom: true }), false);
   assert.equal(shouldLoadOlder(fits, 12, { hasMore: true, loading: false, pendingBottom: false }), false);
+});
+
+test("selectRoomNoticeBanner keeps unrecovered built-in failure banner and Retry across @helper messages and clears on recovery", () => {
+  const baseRoom = {
+    id: "pi-room",
+    mode: "builtin",
+    last_seq: 1,
+    builtin_agent: { argv: ["pi"], alias: "pi", terminal: "t-pi-2", session_id: "sess-2", ready: false, failed_seq: 1 },
+    members: {
+      // Stale previous session with an old error must never hijack the Open terminal target.
+      "t-pi-old": { terminal: "t-pi-old", alias: "pi", last_read_seq: 0, failed_seq: 1, last_error: "old error" },
+      "t-pi-2": { terminal: "t-pi-2", alias: "pi", last_read_seq: 0, failed_seq: 1, last_error: "exited before ready (exit 127)" },
+    },
+    notices: [
+      { seq: 1, text: "Failed to start built-in agent: exited before ready (exit 127)", time: "2026-12-08T10:00:00.000Z" },
+    ],
+  };
+
+  // #1 failed -> shows Pi's notice with Retry and targets the CURRENT built-in terminal t-pi-2.
+  const b1 = selectRoomNoticeBanner(baseRoom, { seq: 1, from_type: "human" }, null);
+  assert.equal(b1?.canRetry, true);
+  assert.equal(b1?.terminal, "t-pi-2");
+  assert.match(b1?.text ?? "", /exit 127/);
+
+  // #2 @helper succeeded -> last_seq advances to 2, Pi is still failed at #1 -> banner + Retry stay visible.
+  const afterHelper = {
+    ...baseRoom,
+    last_seq: 2,
+    members: {
+      ...baseRoom.members,
+      "t-helper": { terminal: "t-helper", alias: "helper", last_read_seq: 2, failed_seq: null, last_error: null },
+    },
+  };
+  const b2 = selectRoomNoticeBanner(afterHelper, { seq: 2, from_type: "human" }, null);
+  assert.equal(b2?.canRetry, true);
+  assert.equal(b2?.terminal, "t-pi-2");
+  assert.match(b2?.text ?? "", /exit 127/);
+
+  // Pi recovers -> failed_seq/last_error/notices cleared -> banner disappears.
+  const recovered = {
+    ...afterHelper,
+    last_seq: 3,
+    builtin_agent: { ...afterHelper.builtin_agent, terminal: "t-pi-3", ready: true, failed_seq: null },
+    members: {
+      ...afterHelper.members,
+      "t-pi-3": { terminal: "t-pi-3", alias: "pi", last_read_seq: 3, failed_seq: null, last_error: null },
+    },
+    notices: [],
+  };
+  assert.equal(selectRoomNoticeBanner(recovered, { seq: 3, from_type: "human" }, null), null);
+
+  // Same alias ("pi"), same seq (#1), two consecutive sessions failing with started=false:
+  // old t-pi-1 appears first in room.members, but Open terminal must target current cfg.terminal (t-pi-2).
+  const doubleFailRoom = {
+    id: "pi-double",
+    mode: "builtin",
+    last_seq: 1,
+    builtin_agent: { argv: ["pi"], alias: "pi", terminal: "t-pi-2", session_id: "sess-2", ready: true, failed_seq: null },
+    members: {
+      "t-pi-1": { terminal: "t-pi-1", alias: "pi", last_read_seq: 0, failed_seq: 1, last_error: "Core did not confirm prompt start" },
+      "t-pi-2": { terminal: "t-pi-2", alias: "pi", last_read_seq: 0, failed_seq: 1, last_error: "Core did not confirm prompt start" },
+    },
+    notices: [
+      { seq: 1, text: "@pi did not confirm #1 (Core did not confirm prompt start) — inspect terminal or click Retry", time: "2026-12-08T10:01:00.000Z" },
+    ],
+  };
+  const bDouble = selectRoomNoticeBanner(doubleFailRoom, { seq: 1, from_type: "human" }, null);
+  assert.equal(bDouble?.canRetry, true);
+  assert.equal(bDouble?.terminal, "t-pi-2");
+});
+
+test("resolveAgentOpenAction uses terminal.peek for pane-less built-in sessions and preserves focus for paned or normal @agents", () => {
+  const room = {
+    id: "solo",
+    mode: "builtin",
+    builtin_agent: { argv: ["pi"], alias: "pi", terminal: "t-pi" },
+  };
+  const liveAgents = [
+    { terminal: "t-pi", handle: "pi", builtinRoom: "solo", builtinSession: "s1" },
+    { terminal: "t-helper", handle: "helper", builtinRoom: null, builtinSession: null },
+  ];
+  const rawTerms = [
+    { address: "t-pi", labels: { "herdr.chat.builtin": "solo" } },
+    { address: "t-helper", labels: {} },
+  ];
+
+  // Built-in session without a pane -> peek in place (by terminal address or @handle).
+  assert.deepEqual(
+    resolveAgentOpenAction("t-pi", { room, agents: liveAgents, terminals: rawTerms, panes: [] }),
+    { action: "peek", terminal: "t-pi" },
+  );
+  assert.deepEqual(
+    resolveAgentOpenAction("@pi", { room, agents: liveAgents, terminals: rawTerms, panes: [] }),
+    { action: "peek", terminal: "t-pi" },
+  );
+
+  // Exited built-in session omitted from live lists -> still peeks via room.builtin_agent.terminal.
+  assert.deepEqual(
+    resolveAgentOpenAction("t-pi", { room, agents: [], terminals: [], panes: [] }),
+    { action: "peek", terminal: "t-pi" },
+  );
+
+  // Built-in session that already has a pane (user kept it) -> focus existing pane.
+  assert.deepEqual(
+    resolveAgentOpenAction("t-pi", { room, agents: liveAgents, terminals: rawTerms, panes: [{ terminal: "t-pi" }] }),
+    { action: "focus", terminal: "t-pi" },
+  );
+
+  // Normal @agent -> always preserves focus behavior.
+  assert.deepEqual(
+    resolveAgentOpenAction("@helper", { room, agents: liveAgents, terminals: rawTerms, panes: [] }),
+    { action: "focus", terminal: "t-helper" },
+  );
 });

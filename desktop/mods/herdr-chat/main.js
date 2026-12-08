@@ -6,17 +6,18 @@
 import { View, div, image, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, Scrollbar, TextView, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import {
-  agents as herdrAgents, checking, closeOverlay, exec, focused, layout, openOverlay,
-  panes, pickFiles, props, run, setShared, settings, shared, spaces, terminals, theme, watchFolder, window,
+  agents as herdrAgents, checking, closeOverlay, exec, focused, knownAgents, layout, openOverlay,
+  panes, pickFiles, pickFolder, props, run, setShared, settings, shared, spaces, terminals, theme, watchFolder, window,
 } from "herdr";
 import {
-  activeMemberSignals, applyRefreshPage, chatArgv, compactAge, composeMessageWithFiles, fileBaseName,
-  filterMentionCandidates, findViewportBottomSeq, formatLocalTime, enterCandidateFor, failedDraftDisposition, formatMessageMarkdown, isNearBottom, settledRoomId, isImagePath,
+  activeMemberSignals, applyRefreshPage, buildRoomConfigCliArgs, chatArgv, compactAge, composeMessageWithFiles, fileBaseName,
+  filterMentionCandidates, filterVisibleAgents, findViewportBottomSeq, formatCommandArgv, formatLocalTime, enterCandidateFor, failedDraftDisposition, formatMessageMarkdown, isNearBottom, settledRoomId, isImagePath,
   liveAgentsFromHerdr, measuredPrependDelta, memberNoReplyHint, mentionQueryAtCursor,
-  mergeAttachedFiles, mergeMessages, prioritizeRoomMembers, resolveComposerEnter, roomLastActive, roomStatus, sameMessageGroup, scrollPinTop, shouldLoadOlder, sliceHistoryPage, stepIndex, unreadCount, unzoomPx,
+  mergeAttachedFiles, mergeMessages, prioritizeRoomMembers, resolveAgentOpenAction, resolveComposerEnter, roomLastActive, roomStatus, sameMessageGroup, scrollPinTop, selectRoomNoticeBanner, selectableKnownAgents, shouldLoadOlder, sliceHistoryPage, stepIndex, unreadCount, unzoomPx,
 } from "./model.js";
 
 const MESSAGE_PAGE_SIZE = 30;
+const KNOWN_AGENTS_CACHE = "herdr-chat.known-agents";
 
 const STAGE_STACK = "stage";
 const PICKER_CONTEXT = "HerdrChatPicker";
@@ -73,7 +74,8 @@ export default class HerdrChat extends View {
     // Right-click menu on a sidebar room and its rename prompt (Herdr's space style).
     this.menuSpec = p.roomMenu ?? null;
     this.renameSpec = p.renameRoom ?? null;
-    this.sidebarMode = !this.dialogSpec && !this.menuSpec && !this.renameSpec && Boolean(p.sidebar);
+    this.configSpec = p.roomConfig ?? null;
+    this.sidebarMode = !this.dialogSpec && !this.menuSpec && !this.renameSpec && !this.configSpec && Boolean(p.sidebar);
     this.handle = cx.focus_handle();
     this.rooms = [];
     this.messages = [];
@@ -100,7 +102,6 @@ export default class HerdrChat extends View {
     this.lastRev = Number(shared("herdr-chat.rev")) || 0;
     this.error = null;
     this.busy = false;
-    this.creating = false;
     this.mentionHit = null;
     this.mentionIndex = 0;
     this.composerFocused = false;
@@ -132,14 +133,53 @@ export default class HerdrChat extends View {
       cx.timer.after(300, () => this.renameInput?.focus());
       return;
     }
+    if (this.configSpec) {
+      const spec = this.configSpec;
+      this.cfgMode = spec.mode === "builtin" ? "builtin" : "mention";
+      const cached = shared(KNOWN_AGENTS_CACHE) ?? shared("new-menu.agents")?.[""] ?? [];
+      this.knownAgentsList = selectableKnownAgents(cached);
+      this.knownAgentsLoading = this.knownAgentsList.length === 0;
+      this.knownAgentsFailed = false;
+      const defaultInstalled = this.knownAgentsList.find(a => a.installed);
+      const initialAgent = spec.agent || (defaultInstalled ? formatCommandArgv(defaultInstalled.run) : "");
+      this.cfgTitleInput = InputState.new({ placeholder: "e.g. backend-dev", value: spec.title ?? "" });
+      this.cfgAgentInput = InputState.new({ placeholder: "Pick a Herdr agent above or enter a command…", value: initialAgent });
+      this.cfgCwdInput = InputState.new({ placeholder: "Working directory (optional, defaults to home)", value: spec.cwd ?? "" });
+      const onSubmit = (_e, cx) => { cx.spawn(async cx => { await this.submitRoomConfig(cx); }); };
+      this.cfgTitleInput.on("submit", onSubmit);
+      this.cfgAgentInput.on("submit", onSubmit);
+      this.cfgCwdInput.on("submit", onSubmit);
+      this.cfgTitleInput.on("change", (_e, cx) => { this.error = null; cx.notify(); });
+      this.cfgAgentInput.on("change", (_e, cx) => { this.error = null; cx.notify(); });
+      this.cfgTitleInput.focus();
+      if (!checking()) {
+        cx.spawn(async cx => {
+          try {
+            const fresh = selectableKnownAgents(await knownAgents());
+            if (this.closed) return;
+            this.knownAgentsList = fresh;
+            this.knownAgentsLoading = false;
+            this.knownAgentsFailed = false;
+            setShared(KNOWN_AGENTS_CACHE, fresh);
+            // If user hasn't typed a command yet on a new room, default to the top installed Herdr agent.
+            if (!spec.id && !(this.cfgAgentInput?.value() ?? "").trim()) {
+              const first = fresh.find(a => a.installed);
+              if (first) this.cfgAgentInput?.set_value(formatCommandArgv(first.run));
+            }
+          } catch {
+            if (this.closed) return;
+            this.knownAgentsLoading = false;
+            this.knownAgentsFailed = true;
+          }
+          cx.notify();
+        });
+      }
+      return;
+    }
 
     if (this.sidebarMode) {
       // Keeps the "last active" ages (10m, 2h, 1d) current.
       cx.timer.every(30000, cx => { if (!this.closed && window()?.visible !== false) cx.notify(); });
-      this.newRoomInput = InputState.new({ placeholder: "room-name…" });
-      this.newRoomInput.on("submit", (_e, cx) => {
-        cx.spawn(async cx => { await this.submitNewRoom(cx); });
-      });
     } else {
       this.scroll = ScrollHandle.new();
       this.pickerScroll = ScrollHandle.new();
@@ -197,7 +237,10 @@ export default class HerdrChat extends View {
     this.closed = true;
     this.watchPending?.cancel?.();
     this.composer?.release?.();
-    this.newRoomInput?.release?.();
+    this.renameInput?.release?.();
+    this.cfgTitleInput?.release?.();
+    this.cfgAgentInput?.release?.();
+    this.cfgCwdInput?.release?.();
     this.scroll?.release?.();
     this.pickerScroll?.release?.();
   }
@@ -231,9 +274,10 @@ export default class HerdrChat extends View {
     return this.rankCandidates(this.liveAgents(), this.mentionHit.query);
   }
 
-  /** Mention candidates for `query`, with this room's members first. */
+  /** Mention candidates for `query`, hiding other rooms' and stale built-in sessions and putting this room's members first. */
   rankCandidates(agents, query) {
-    return prioritizeRoomMembers(filterMentionCandidates(agents, query), this.activeRoom, this.messages);
+    const visible = filterVisibleAgents(agents, this.activeRoom);
+    return prioritizeRoomMembers(filterMentionCandidates(visible, query), this.activeRoom, this.messages);
   }
 
   async bootstrap(cx) {
@@ -636,18 +680,215 @@ export default class HerdrChat extends View {
     openOverlay({
       mod: "herdr-chat",
       kind: "popup",
-      width: 200,
-      height: 140,
-      props: { roomMenu: { id: room.id, title: room.title || room.id, messageCount: room.last_seq ?? 0 } },
+      width: 210,
+      height: 180,
+      props: {
+        roomMenu: {
+          id: room.id,
+          title: room.title || room.id,
+          mode: room.mode === "builtin" ? "builtin" : "mention",
+          builtin_agent: room.builtin_agent ?? null,
+          messageCount: room.last_seq ?? 0,
+        },
+      },
     });
   }
 
   roomMenuItems() {
     return [
+      { label: "Room settings…", icon: "settings", run: spec => this.openRoomConfigDialog(spec) },
       { label: "Rename", icon: "square-pen", run: spec => this.openRenameDialog(spec) },
       { label: "Clear messages", icon: "minus", run: spec => this.openClearDialog(spec) },
       { label: "Close", icon: "x", separator: true, run: spec => this.openDeleteDialog(spec) },
     ];
+  }
+
+  openRoomConfigDialog(room = null) {
+    const activeSpace = spaces().find(s => s.active);
+    const isEdit = Boolean(room?.id);
+    // Omit fixed height so the dialog sizes tightly to its content in both
+    // Mention mode (compact, no blank void) and Built-in Agent mode (no clipping).
+    openOverlay({
+      mod: "herdr-chat",
+      kind: "dialog",
+      width: 460,
+      props: {
+        roomConfig: isEdit
+          ? {
+              id: room.id,
+              title: room.title || room.id,
+              mode: room.mode === "builtin" ? "builtin" : "mention",
+              agent: formatCommandArgv(room.builtin_agent?.argv ?? []),
+              cwd: room.builtin_agent?.cwd ?? "",
+            }
+          : {
+              id: null,
+              title: "",
+              mode: "mention",
+              agent: "",
+              cwd: activeSpace?.folder ?? "",
+            },
+      },
+    });
+  }
+
+  async submitRoomConfig(cx, { restartAgent = false } = {}) {
+    if (this.busy) return;
+    const isEdit = Boolean(this.configSpec?.id);
+    const built = buildRoomConfigCliArgs(isEdit, {
+      id: this.configSpec?.id,
+      title: this.cfgTitleInput?.value() ?? "",
+      mode: this.cfgMode,
+      agent: this.cfgAgentInput?.value() ?? "",
+      cwd: this.cfgCwdInput?.value() ?? "",
+      restartAgent,
+    });
+    if (!built.ok) {
+      this.error = built.error;
+      cx.notify();
+      return;
+    }
+    this.busy = true;
+    this.error = null;
+    cx.notify();
+    try {
+      await runChatCli(built.args);
+      if (!isEdit) {
+        setShared("herdr-chat.room", built.id);
+        run("layout.select", { stack: STAGE_STACK, child: CHAT_CHILD });
+      }
+      bumpChatRev();
+      closeOverlay(this.dialogOverlay);
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : String(err);
+      this.busy = false;
+      if (!this.closed) cx.notify();
+    }
+  }
+
+  renderRoomConfigDialog(t) {
+    const spec = this.configSpec;
+    const isEdit = Boolean(spec?.id);
+    const isBuiltin = this.cfgMode === "builtin";
+    const activeCmd = (this.cfgAgentInput?.value() ?? "").trim();
+    const installedCount = (this.knownAgentsList ?? []).filter(a => a.installed).length;
+
+    return v_flex().id("chat-config-dialog").track_focus(this.handle).w_full().p(18).gap(14).rounded(10).bg(t.popover).text_size(13)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          cx.stop_propagation();
+          closeOverlay(this.dialogOverlay);
+        }
+      })
+      .child(h_flex().items_center().gap(8)
+        .child(div().size(22).flex_none().rounded(6).bg(isEdit ? roomTint(spec.id) : t.accent)
+          .flex().items_center().justify_center().text_size(11.5).font_bold().text_color("#ffffff").child("#"))
+        .child(v_flex().flex_1().min_w(0).gap(1)
+          .child(div().text_size(14.5).font_semibold().text_color(t.foreground).truncate()
+            .child(isEdit ? "Room settings" : "New room"))
+          .when(isEdit, el => el.child(div().text_size(10.5).text_color(t.dim).child(`#${spec.id}`))))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(v_flex().gap(5)
+        .child(div().text_size(11.5).font_medium().text_color(t.muted).child("Room name"))
+        .child(Input.new(this.cfgTitleInput).w_full().h(32).px(9).rounded(7)
+          .bg(t.background).border_1().border_color(t.input).text_size(13).text_color(t.foreground)))
+      .child(v_flex().gap(5)
+        .child(div().text_size(11.5).font_medium().text_color(t.muted).child("Mode"))
+        .child(h_flex().w_full().gap(8)
+          .child(v_flex().id("cfg-mode-mention").flex_1().min_w(0).overflow_hidden().px(10).py(8).gap(2).rounded(8).cursor_pointer()
+            .bg(!isBuiltin ? t.selected : t.surface).border_1().border_color(!isBuiltin ? t.accent : t.border)
+            .hover(s => s.bg(!isBuiltin ? t.selected : t.hover))
+            .on_click((_e, cx) => { this.cfgMode = "mention"; this.error = null; this.handle.focus(); cx.notify(); })
+            .child(div().truncate().text_size(12.5).font_semibold().text_color(!isBuiltin ? t.foreground : t.muted).child("Mention (@)"))
+            .child(div().truncate().text_size(10.5).text_color(t.dim).child("Wake agents with @mention")))
+          .child(v_flex().id("cfg-mode-builtin").flex_1().min_w(0).overflow_hidden().px(10).py(8).gap(2).rounded(8).cursor_pointer()
+            .bg(isBuiltin ? t.selected : t.surface).border_1().border_color(isBuiltin ? t.accent : t.border)
+            .hover(s => s.bg(isBuiltin ? t.selected : t.hover))
+            .on_click((_e, cx) => { this.cfgMode = "builtin"; this.error = null; this.handle.focus(); cx.notify(); })
+            .child(div().truncate().text_size(12.5).font_semibold().text_color(isBuiltin ? t.foreground : t.muted).child("Built-in Agent"))
+            .child(div().truncate().text_size(10.5).text_color(t.dim).child("Auto-reply · no @ needed")))))
+      .when(isBuiltin, el => el.child(
+        v_flex().w_full().gap(10)
+          .child(v_flex().w_full().gap(5)
+            .child(h_flex().items_center().justify_between()
+              .child(div().text_size(11.5).font_medium().text_color(t.muted).child("Herdr agents"))
+              .child(div().text_size(10.5).text_color(t.dim)
+                .child(this.knownAgentsLoading ? "Checking…" : `${installedCount} installed`)))
+            .child(v_flex().id("cfg-agent-list").w_full().h(136).overflow_y_scrollbar().p(4).gap(2)
+              .rounded(7).bg(t.background).border_1().border_color(t.border)
+              .when((this.knownAgentsList ?? []).length === 0, list => list.child(
+                div().px(8).py(6).text_size(11.5).text_color(t.dim)
+                  .child(this.knownAgentsFailed ? "Could not load local Herdr agents — enter a command below." : "Checking local Herdr agents…"),
+              ))
+              .children((this.knownAgentsList ?? []).map(a => {
+                const cmd = formatCommandArgv(a.run);
+                const picked = activeCmd === cmd;
+                const glyph = a.icon
+                  ? (a.tint ? svg(a.icon).size(14).flex_none().text_color(a.installed ? t.foreground : t.dim) : image(a.icon).size(14).flex_none())
+                  : svg(ICON("terminal")).size(14).flex_none().text_color(t.muted);
+                return h_flex().id(`cfg-ag-${a.key}`).h(28).px(8).gap(8).flex_none().rounded(6).items_center()
+                  .when(a.installed, row => row.cursor_pointer().hover(s => s.bg(picked ? t.selected : t.hover)))
+                  .when(picked, row => row.bg(t.selected))
+                  .on_click((_e, cx) => {
+                    if (!a.installed) return;
+                    this.cfgAgentInput?.set_value(cmd);
+                    this.error = null;
+                    this.handle.focus();
+                    cx.notify();
+                  })
+                  .child(glyph)
+                  .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium()
+                    .text_color(a.installed ? t.foreground : t.dim).child(a.name || a.key))
+                  .child(div().max_w(160).truncate().text_size(10.5).text_color(picked ? t.accent : t.dim)
+                    .child(a.installed ? cmd : "not installed"));
+              }))))
+          .child(v_flex().w_full().gap(5)
+            .child(div().text_size(11.5).font_medium().text_color(t.muted).child("Command"))
+            .child(Input.new(this.cfgAgentInput).w_full().h(30).px(9).rounded(7)
+              .bg(t.background).border_1().border_color(t.input).text_size(12.5).text_color(t.foreground)))
+          .child(v_flex().w_full().gap(5)
+            .child(div().text_size(11.5).font_medium().text_color(t.muted).child("Working directory (optional)"))
+            .child(h_flex().w_full().gap(6).items_center()
+              .child(Input.new(this.cfgCwdInput).flex_1().min_w(0).h(30).px(9).rounded(7)
+                .bg(t.background).border_1().border_color(t.input).text_size(12).text_color(t.foreground))
+              .child(h_flex().id("cfg-pick-cwd").h(30).px(9).flex_none().rounded(7).items_center().cursor_pointer()
+                .bg(t.surface).border_1().border_color(t.border).text_color(t.muted)
+                .hover(s => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Choose folder")
+                .on_click((_e, cx) => {
+                  cx.spawn(async cx => {
+                    const folder = await pickFolder({ prompt: "Choose working directory" }).catch(() => null);
+                    if (folder && !this.closed) {
+                      this.cfgCwdInput?.set_value(folder);
+                      cx.notify();
+                    }
+                  });
+                })
+                .child(svg(ICON("folder")).size(13))))),
+      ))
+      .when(Boolean(this.error), el => el.child(
+        div().text_size(11).text_color(t.blocked).child(this.error),
+      ))
+      .child(h_flex().w_full().pt(2).items_center().justify_between().gap(8).text_size(12)
+        .child(isEdit && isBuiltin
+          ? h_flex().id("cfg-restart").h(30).px(10).items_center().rounded(7)
+              .border_1().border_color(t.border).bg(t.surface).text_size(11.5).text_color(t.muted).cursor_pointer()
+              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("Stop current background session and start fresh on next message")
+              .on_click((_e, cx) => { cx.spawn(async cx => { await this.submitRoomConfig(cx, { restartAgent: true }); }); })
+              .child("Restart session")
+          : div())
+        .child(h_flex().gap(8)
+          .child(h_flex().id("cfg-cancel").h(32).px(14).items_center().rounded(8)
+            .border_1().border_color(t.input).bg(t.raised).text_color(t.foreground).cursor_pointer()
+            .hover(s => s.opacity(0.88))
+            .on_click(() => closeOverlay(this.dialogOverlay))
+            .child("Cancel"))
+          .child(h_flex().id("cfg-save").h(32).px(14).items_center().rounded(8)
+            .bg(t.solid).text_color(t.solid_foreground).font_medium().cursor_pointer()
+            .hover(s => s.opacity(0.9))
+            .on_click((_e, cx) => { cx.spawn(async cx => { await this.submitRoomConfig(cx); }); })
+            .child(this.busy ? "Saving…" : (isEdit ? "Save" : "Create room")))));
   }
 
   chooseRoomMenu(i) {
@@ -742,6 +983,7 @@ export default class HerdrChat extends View {
         confirmDelete: {
           id: room.id,
           title: room.title || room.id,
+          mode: room.mode === "builtin" ? "builtin" : "mention",
           messageCount: room.last_seq ?? 0,
         },
       },
@@ -808,43 +1050,19 @@ export default class HerdrChat extends View {
   }
 
   jumpToAgent(handleOrTerminal) {
-    const agents = this.liveAgents();
-    const key = String(handleOrTerminal).replace(/^@+/, "").toLowerCase();
-    const target = agents.find(a =>
-      a.terminal.toLowerCase() === key ||
-      a.handle.toLowerCase() === key ||
-      a.spaceName?.toLowerCase() === key,
-    );
+    const decision = resolveAgentOpenAction(handleOrTerminal, {
+      room: this.activeRoom,
+      agents: this.liveAgents(),
+      terminals: terminals(),
+      panes: panes(),
+    });
+    if (decision.action === "peek" && decision.terminal) {
+      // Built-in background session with no pane: peek in place over chat without creating a pane or switching stage.
+      run("terminal.peek", { terminal: decision.terminal });
+      return;
+    }
     run("layout.select", { stack: STAGE_STACK, child: WORK_CHILD });
-    if (target) {
-      run("agent.focus", { terminal: target.terminal });
-    }
-  }
-
-  async submitNewRoom(cx) {
-    const raw = (this.newRoomInput?.value() ?? "").trim();
-    const name = raw.toLowerCase().replace(/\s+/g, "-");
-    if (!name || this.busy) return;
-    this.busy = true;
-    this.error = null;
-    cx.notify();
-    try {
-      if (!this.rooms.some(r => r.id === name)) {
-        const createArgs = ["room", "create", name, ...(raw !== name ? ["--title", raw] : []), "--json"];
-        await runChatCli(createArgs);
-      }
-      this.newRoomInput.set_value("");
-      this.creating = false;
-      setShared("herdr-chat.room", name);
-      bumpChatRev();
-      run("layout.select", { stack: STAGE_STACK, child: CHAT_CHILD });
-      await this.refresh(cx);
-    } catch (err) {
-      this.error = err instanceof Error ? err.message : String(err);
-    } finally {
-      this.busy = false;
-      if (!this.closed) cx.notify();
-    }
+    if (decision.terminal) run("agent.focus", { terminal: decision.terminal });
   }
 
   handleComposerEnter(shift, cx) {
@@ -1081,7 +1299,9 @@ export default class HerdrChat extends View {
     const title = isClear ? `Clear #${spec.title || spec.id}?` : `Delete #${spec.title || spec.id}?`;
     const body = isClear
       ? `This clears ${msgWord} from #${spec.id} and resets its hop counter. The room and running agents will stay open.`
-      : `This permanently removes #${spec.id} and its ${msgWord}. Running agents will not be stopped.`;
+      : spec.mode === "builtin"
+        ? `This permanently removes #${spec.id}, its ${msgWord}, and stops its built-in background agent session.`
+        : `This permanently removes #${spec.id} and its ${msgWord}. Running agents will not be stopped.`;
     const confirmLabel = isClear
       ? (this.busy ? "Clearing…" : "Clear messages")
       : (this.busy ? "Deleting…" : "Delete room");
@@ -1151,41 +1371,18 @@ export default class HerdrChat extends View {
     const byTerminal = new Map(this.liveAgents().map(a => [a.terminal, a]));
 
     return v_flex().id("chat-sidebar").track_focus(this.handle).size_full().min_h(0).bg(t.chrome).text_size(13)
-      .on_key_down((e, cx) => {
-        if (e.key === "escape" && this.creating) {
-          this.creating = false;
-          this.error = null;
-          cx.stop_propagation();
-          cx.notify();
-        }
-      })
       .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().flex_none().text_size(11.5).text_color(t.dim)
         .child("Rooms")
         .child(div().id("chat-new-toggle").size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
           .hover(s => s.bg(t.hover).text_color(t.foreground))
           .tooltip("New room")
-          .on_click((_e, cx) => {
-            this.creating = !this.creating;
-            this.error = null;
-            if (this.creating) this.newRoomInput?.focus();
-            cx.notify();
-          })
+          .on_click(() => this.openRoomConfigDialog(null))
           .child(svg(ICON("plus")).size(14))))
-      .when(this.creating, el => el.child(
-        h_flex().px(10).pb(6).gap(5).items_center().flex_none()
-          .child(Input.new(this.newRoomInput).flex_1().min_w(0).h(26).px(8).rounded(6)
-            .bg(t.background).border_1().border_color(t.accent).text_size(12).text_color(t.foreground))
-          .child(h_flex().id("chat-new-submit").h(26).px(8).items_center().rounded(6).bg(t.solid)
-            .text_size(11).font_medium().text_color(t.solid_foreground).cursor_pointer()
-            .hover(s => s.opacity(0.9))
-            .on_click((_e, cx) => { cx.spawn(async cx => { await this.submitNewRoom(cx); }); })
-            .child("Add")),
-      ))
       .when(Boolean(this.error), el => el.child(
         div().px(12).pb(4).text_size(10.5).text_color(t.blocked).child(this.error),
       ))
       .child(v_flex().flex_1().min_h(0).px(8).pb(6).overflow_y_scroll().gap(1)
-        .when(!this.rooms.length && !this.creating, el => el.child(
+        .when(!this.rooms.length, el => el.child(
           div().px(8).py(4).text_size(11.5).text_color(t.dim).child("No rooms yet"),
         ))
         .children(this.rooms.map(room => {
@@ -1259,15 +1456,8 @@ export default class HerdrChat extends View {
     const signals = activeMemberSignals(room, byTerminal);
     const canSend = (this.draft.trim().length > 0 || this.attachedFiles.length > 0) && !this.busy;
     const lastMsg = this.messages[this.messages.length - 1] ?? null;
-    const rawNotice = (room.notices ?? []).find(n => n.seq === room.last_seq) ?? null;
-    const hideAgentProseNotice = Boolean(
-      rawNotice &&
-      lastMsg?.seq === rawNotice.seq &&
-      lastMsg?.from_type === "agent" &&
-      String(rawNotice.text || "").startsWith("No live agent matched "),
-    );
-    const noticeKey = rawNotice ? `${room.id}:${rawNotice.seq}:${rawNotice.text}` : null;
-    const latestNotice = (!hideAgentProseNotice && noticeKey && noticeKey !== this.dismissedNoticeKey) ? rawNotice : null;
+    const noticeBanner = selectRoomNoticeBanner(room, lastMsg, this.dismissedNoticeKey);
+    const noticeKey = noticeBanner?.key ?? null;
 
     const unsent = this.unsentDrafts?.get(room.id) ?? [];
     const pickerContext = !this.mentionHit ? null : candidates.length > 0 ? PICKER_CONTEXT : PICKER_EMPTY_CONTEXT;
@@ -1288,7 +1478,7 @@ export default class HerdrChat extends View {
             v_flex().mt(4).gap(8).items_center()
               .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("LIVE AGENTS AVAILABLE NOW"))
               .child(h_flex().gap(6).flex_wrap().justify_center().max_w(580)
-                .children(agents.slice(0, 8).map(agent =>
+                .children(filterVisibleAgents(agents, room).slice(0, 8).map(agent =>
                   h_flex().id(`quick-${agent.terminal}`).h(28).px(10).gap(6).rounded(99).bg(t.surface).border_1().border_color(t.border)
                     .items_center().cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent))
                     .tooltip(`${agent.spaceName ?? ""} · @${agent.handle}`)
@@ -1323,7 +1513,7 @@ export default class HerdrChat extends View {
         const senderLabel = isHuman ? "You" : `@${msg.from}`;
         const hhmm = formatLocalTime(msg.time);
         const subTag = liveSender ? `${liveSender.app}${liveSender.spaceName ? ` · ${liveSender.spaceName}` : ""}` : msg.from_terminal;
-        const noMentionHint = isHuman && (!msg.mentions || msg.mentions.length === 0);
+        const noMentionHint = isHuman && room.mode !== "builtin" && (!msg.mentions || msg.mentions.length === 0);
         streamChildren.push(
           h_flex().id(`msg-${msg.seq}`).w_full().max_w(780).mx("auto").flex_none()
             .px(10).py(grouped ? 2 : 7).mt(grouped ? 0 : 6).gap(12).items_start().rounded(8)
@@ -1487,6 +1677,17 @@ export default class HerdrChat extends View {
           .child(div().size(22).flex_none().rounded(6).bg(roomTint(room.id))
             .flex().items_center().justify_center().text_size(12).font_bold().text_color("#ffffff").child("#"))
           .child(div().text_size(14.5).font_semibold().text_color(t.foreground).truncate().child(room.title || room.id))
+          .when(room.mode === "builtin" && Boolean(room.builtin_agent), el => {
+            const cfg = room.builtin_agent;
+            const liveBuiltin = cfg.terminal ? byTerminal.get(cfg.terminal) : null;
+            const label = cfg.alias || cfg.argv?.[0] || "agent";
+            return h_flex().id("stage-builtin-pill").h(22).px(7).gap(5).rounded(99).bg(t.surface).border_1().border_color(t.border)
+              .items_center().cursor_pointer().hover(s => s.bg(t.hover).border_color(t.input))
+              .tooltip(`Built-in session: ${(cfg.argv ?? []).join(" ")}${cfg.cwd ? ` (${cfg.cwd})` : ""} — Click to configure`)
+              .on_click(() => this.openRoomConfigDialog(room))
+              .child(this.statusGlyph(liveBuiltin?.status, t))
+              .child(div().text_size(10.5).font_medium().text_color(t.muted).child(`built-in · ${label}`));
+          })
           .when((room.hop_count ?? 0) > 0 || room.paused, el => el.child(
             div().px(7).py(2).rounded(99).bg(room.paused ? t.surface : t.raised).border_1().border_color(room.paused ? t.blocked : t.border)
               .text_size(10.5).text_color(room.paused ? t.blocked : t.muted)
@@ -1598,18 +1799,33 @@ export default class HerdrChat extends View {
       // Bottom Centered Composer + Keyboard-Navigable Sliding-Window @mention Picker
       .child(v_flex().w_full().flex_none().px(24).pb(16).pt(6)
         .child(v_flex().w_full().max_w(780).mx("auto").gap(8)
-          .when(Boolean(latestNotice || this.composerHint) && !this.mentionHit, el => el.child(
-            h_flex().px(12).py(6).rounded(8).bg(t.surface).border_1().border_color(t.border).gap(8).items_center()
-              .child(div().size(6).rounded(3).bg(t.working))
-              .child(div().flex_1().text_size(11.5).text_color(t.muted).child(this.composerHint || latestNotice.text))
-              .child(div().id("chat-hint-close").px(4).cursor_pointer().text_size(11).text_color(t.dim)
-                .hover(s => s.text_color(t.foreground))
-                .on_click((_e, cx) => {
-                  if (this.composerHint) this.composerHint = null;
-                  else if (noticeKey) this.dismissedNoticeKey = noticeKey;
-                  cx.notify();
-                }).child("×")),
-          ))
+          .when(Boolean(noticeBanner || this.composerHint) && !this.mentionHit, el => {
+            const isFailed = Boolean(noticeBanner?.canRetry && !this.composerHint);
+            const openTerminal = isFailed ? noticeBanner.terminal : null;
+            return el.child(
+              h_flex().w_full().min_w(0).px(12).py(6).rounded(8).bg(t.surface).border_1().border_color(isFailed ? t.blocked : t.border).gap(8).items_center()
+                .child(div().size(6).flex_none().rounded(3).bg(isFailed ? t.blocked : t.working))
+                .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.muted).child(this.composerHint || noticeBanner.text))
+                .when(isFailed, row => row
+                  .when(Boolean(openTerminal), r => r.child(
+                    div().id("chat-failed-open").px(6).flex_none().cursor_pointer().text_size(11).font_medium().text_color(t.accent)
+                      .hover(s => s.opacity(0.8))
+                      .on_click(() => this.jumpToAgent(openTerminal))
+                      .child("Open terminal"),
+                  ))
+                  .child(div().id("chat-failed-retry").px(6).flex_none().cursor_pointer().text_size(11).font_medium().text_color(t.foreground)
+                    .hover(s => s.opacity(0.8))
+                    .on_click((_e, cx) => { cx.spawn(async cx => { await this.resumePaused(cx); }); })
+                    .child("Retry")))
+                .child(div().id("chat-hint-close").px(4).flex_none().cursor_pointer().text_size(11).text_color(t.dim)
+                  .hover(s => s.text_color(t.foreground))
+                  .on_click((_e, cx) => {
+                    if (this.composerHint) this.composerHint = null;
+                    else if (noticeKey) this.dismissedNoticeKey = noticeKey;
+                    cx.notify();
+                  }).child("×")),
+            );
+          })
           .when(Boolean(unsent.length) && !this.mentionHit, el => el.child(
             h_flex().px(12).py(6).rounded(8).bg(t.surface).border_1().border_color(t.blocked).gap(8).items_center()
               .child(div().size(6).rounded(3).bg(t.blocked))
@@ -1704,7 +1920,9 @@ export default class HerdrChat extends View {
                 .on_click((_e, cx) => { if (canSend) this.submitDraft(cx); })
                 .child(this.busy ? "Sending…" : "Send")))
             .child(h_flex().px(6).items_center().justify_between().text_size(10.5).text_color(t.dim)
-              .child("Only explicit @mentions wake agents · ↵ send · ⇧↵ newline · ↑↓ move · ↵ / Tab insert · Paste image (⌘V) or drag files")
+              .child(room.mode === "builtin" && room.builtin_agent
+                ? `Direct to built-in ${room.builtin_agent.alias || room.builtin_agent.argv?.[0] || "agent"} (or @mention others) · ↵ send · ⇧↵ newline · Paste image (⌘V) or drag files`
+                : "Only explicit @mentions wake agents · ↵ send · ⇧↵ newline · ↑↓ move · ↵ / Tab insert · Paste image (⌘V) or drag files")
               .child("Alt+↑↓ switch room")))));
   }
 
@@ -1713,6 +1931,7 @@ export default class HerdrChat extends View {
     if (this.dialogSpec) return this.renderConfirmDialog(t);
     if (this.menuSpec) return this.renderRoomMenu(t);
     if (this.renameSpec) return this.renderRenameDialog(t);
+    if (this.configSpec) return this.renderRoomConfigDialog(t);
     return this.sidebarMode ? this.renderSidebar(t, cx) : this.renderStage(t, cx);
   }
 }

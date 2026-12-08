@@ -70,6 +70,8 @@ export function liveAgentsFromTerminals(list) {
       spaceId: t.labels?.["herdr.space"] ?? null,
       machine,
       turn: typeof t.turn === "number" ? t.turn : null,
+      builtinRoom: t.labels?.["herdr.chat.builtin"] ?? null,
+      builtinSession: t.labels?.["herdr.chat.builtin_session"] ?? null,
     };
   });
 }
@@ -724,6 +726,88 @@ export function scrollPinTop(currentOffsetY, targetOffsetY, viewportH) {
 }
 
 /**
+ * Keeps global live agents plus this room's currently owned built-in session,
+ * hiding both other rooms' built-in sessions and stale/superseded sessions of
+ * this room (matches router.ts's `isAgentVisibleToRoom`).
+ * Accepts either a full `room` record or a bare `roomId` string.
+ */
+export function filterVisibleAgents(agents, roomOrId) {
+  const room = roomOrId && typeof roomOrId === "object" ? roomOrId : null;
+  const roomId = room ? room.id : (typeof roomOrId === "string" ? roomOrId : null);
+  return (agents ?? []).filter(a => {
+    if (!a?.builtinRoom) return true;
+    if (!roomId || a.builtinRoom !== roomId) return false;
+    if (!room) return true;
+    if (room.mode !== "builtin" || !room.builtin_agent) return false;
+    if (a.builtinSession) {
+      return Boolean(room.builtin_agent.session_id) && a.builtinSession === room.builtin_agent.session_id;
+    }
+    return Boolean(room.builtin_agent.legacy_terminal) && room.builtin_agent.legacy_terminal === a.terminal;
+  });
+}
+
+/** Formats an argv array into a command string (quoting tokens that contain spaces or quotes). */
+export function formatCommandArgv(argv) {
+  return (argv ?? [])
+    .map(tok => {
+      const s = String(tok ?? "");
+      if (!s) return '""';
+      return /[\s"'\\]/.test(s) ? `"${s.replace(/([\\"])/g, "\\$1")}"` : s;
+    })
+    .join(" ");
+}
+
+/**
+ * Returns local Herdr `knownAgents()` entries that have a launchable `run` argv,
+ * installed agents first while preserving Herdr's most-picked ordering.
+ */
+export function selectableKnownAgents(list) {
+  const valid = (list ?? []).filter(a => a && Array.isArray(a.run) && a.run.length > 0);
+  const installed = valid.filter(a => a.installed);
+  const uninstalled = valid.filter(a => !a.installed);
+  return [...installed, ...uninstalled];
+}
+
+/**
+ * Validates the New Room / Room Settings form and builds the `herdr-chat` CLI
+ * arguments for `room create` or `room config`.
+ */
+export function buildRoomConfigCliArgs(isEdit, form) {
+  const title = String(form?.title ?? "").replace(/\s+/g, " ").trim();
+  const mode = form?.mode === "builtin" ? "builtin" : "mention";
+  const agent = String(form?.agent ?? "").trim();
+  const cwd = String(form?.cwd ?? "").trim();
+
+  if (!title) return { ok: false, error: "Room name is required." };
+  if (mode === "builtin" && !agent) {
+    return { ok: false, error: "Choose or enter an agent command for Built-in Agent mode." };
+  }
+
+  if (isEdit) {
+    const id = String(form?.id ?? "").trim();
+    if (!id) return { ok: false, error: "Missing room id." };
+    const args = ["room", "config", id, "--title", title, "--mode", mode];
+    if (mode === "builtin") {
+      args.push("--agent", agent);
+      args.push("--cwd", cwd);
+      if (form?.restartAgent) args.push("--restart-agent");
+    }
+    args.push("--json");
+    return { ok: true, id, args };
+  }
+
+  const slug = slugify(title);
+  if (!slug) return { ok: false, error: "Room name must include letters or digits." };
+  const args = ["room", "create", slug, "--title", title, "--mode", mode];
+  if (mode === "builtin") {
+    args.push("--agent", agent);
+    if (cwd) args.push("--cwd", cwd);
+  }
+  args.push("--json");
+  return { ok: true, id: slug, args };
+}
+
+/**
  * Picks the message whose bottom edge aligns best with the viewport's bottom
  * edge right before prepending older messages. Because GPUI's `scroll_to_item`
  * scrolls downward just enough to place the target's bottom edge at the
@@ -783,4 +867,163 @@ export function shouldLoadOlder(pos, deltaY, state = {}, threshold = 160) {
   if (!pos?.content || !pos?.viewport || !pos?.offset) return false;
   if (pos.content.height <= pos.viewport.height + 1) return false;
   return pos.offset.y <= threshold;
+}
+
+/**
+ * Selects the active notice banner for a room stage, including its Retry/Open
+ * terminal target when applicable.
+ *
+ * - A notice on `room.last_seq` (excluding suppressed agent prose warnings) is
+ *   shown unless dismissed, with Retry/Open wired only to a member that failed
+ *   at that seq.
+ * - Otherwise, if the room's CURRENT built-in agent session has an unrecovered
+ *   failure (`builtin_agent.failed_seq` or its bound member's `failed_seq` /
+ *   `last_error`), keeps showing that session's failure notice + Retry + its
+ *   own terminal even after newer messages (e.g. `@helper`) advance `last_seq`.
+ */
+export function selectRoomNoticeBanner(room, lastMsg = null, dismissedNoticeKey = null) {
+  if (!room) return null;
+  const notices = Array.isArray(room.notices) ? room.notices : [];
+  const members = Object.values(room.members ?? {});
+  const makeKey = (notice) => `${room.id}:${notice.seq}:${notice.text}`;
+
+  // 1. Check for a notice on the room's latest message seq.
+  let latestRaw = null;
+  for (let i = notices.length - 1; i >= 0; i--) {
+    if (notices[i]?.seq === room.last_seq) {
+      latestRaw = notices[i];
+      break;
+    }
+  }
+  const hideAgentProse = Boolean(
+    latestRaw &&
+    lastMsg?.seq === latestRaw.seq &&
+    lastMsg?.from_type === "agent" &&
+    String(latestRaw.text || "").startsWith("No live agent matched "),
+  );
+  if (latestRaw && !hideAgentProse) {
+    const key = makeKey(latestRaw);
+    if (key !== dismissedNoticeKey) {
+      const text = String(latestRaw.text || "");
+      const cfg = room.mode === "builtin" ? room.builtin_agent : null;
+      const builtinTerm = cfg?.terminal ?? null;
+      const builtinMember = builtinTerm ? room.members?.[builtinTerm] ?? null : null;
+      const isBuiltinSpawnNotice = Boolean(cfg && text.startsWith("Failed to start built-in agent:"));
+      let failedTerminal = null;
+      let canRetry = false;
+      if (isBuiltinSpawnNotice && (typeof cfg.failed_seq === "number" || builtinMember?.failed_seq === latestRaw.seq || Boolean(builtinMember?.last_error))) {
+        canRetry = true;
+        failedTerminal = builtinTerm;
+      } else {
+        const matchesNotice = (m) =>
+          Boolean(m) &&
+          (m.failed_seq === latestRaw.seq || (Boolean(m.last_error) && m.terminal === builtinTerm)) &&
+          (text.startsWith(`@${m.alias} did not confirm `) || text.startsWith(`Delivery to @${m.alias} failed:`));
+        let failedAtSeq = matchesNotice(builtinMember) ? builtinMember : null;
+        if (!failedAtSeq) {
+          for (let i = members.length - 1; i >= 0; i--) {
+            if (matchesNotice(members[i])) {
+              failedAtSeq = members[i];
+              break;
+            }
+          }
+        }
+        if (failedAtSeq) {
+          canRetry = true;
+          failedTerminal = failedAtSeq.terminal;
+        }
+      }
+      return { notice: latestRaw, text, key, canRetry, terminal: failedTerminal };
+    }
+  }
+
+  // 2. Keep showing an unrecovered failure on the CURRENT built-in session
+  // even after later messages (e.g. @helper) advance `room.last_seq`.
+  if (room.mode === "builtin" && room.builtin_agent) {
+    const cfg = room.builtin_agent;
+    const builtinTerm = cfg.terminal ?? null;
+    const builtinMember = builtinTerm ? room.members?.[builtinTerm] ?? null : null;
+    const failSeq = typeof cfg.failed_seq === "number"
+      ? cfg.failed_seq
+      : (typeof builtinMember?.failed_seq === "number" ? builtinMember.failed_seq : null);
+    const hasFailure = failSeq !== null || Boolean(builtinMember?.last_error);
+    if (hasFailure) {
+      const alias = cfg.alias || cfg.argv?.[0]?.split(/[\\/]/).pop() || "agent";
+      const isBuiltinNoticeText = (t) =>
+        t.startsWith("Failed to start built-in agent:") ||
+        t.startsWith(`@${alias} did not confirm `) ||
+        t.startsWith(`Delivery to @${alias} failed:`);
+      let matched = null;
+      if (failSeq !== null) {
+        for (let i = notices.length - 1; i >= 0; i--) {
+          const n = notices[i];
+          if (n?.seq === failSeq && isBuiltinNoticeText(String(n.text || ""))) {
+            matched = n;
+            break;
+          }
+        }
+      }
+      if (!matched) {
+        for (let i = notices.length - 1; i >= 0; i--) {
+          const n = notices[i];
+          if (n && isBuiltinNoticeText(String(n.text || ""))) {
+            matched = n;
+            break;
+          }
+        }
+      }
+      if (!matched && builtinMember?.last_error) {
+        matched = { seq: failSeq ?? room.last_seq ?? 0, text: `Failed to start built-in agent: ${builtinMember.last_error}` };
+      }
+      if (matched) {
+        const key = makeKey(matched);
+        if (key !== dismissedNoticeKey) {
+          return {
+            notice: matched,
+            text: String(matched.text || ""),
+            key,
+            canRetry: true,
+            terminal: builtinTerm,
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Decides how clicking a member chip, @mention, or Open terminal should open
+ * the target agent:
+ * - Room built-in agent with NO existing pane -> `{ action: "peek", terminal }`
+ *   (uses native `terminal.peek`, stays on chat stage, never calls `terminal.keep` or `agent.focus`).
+ * - Built-in agent that already has a pane, or any normal @agent ->
+ *   `{ action: "focus", terminal }` (switches to work stage and calls `agent.focus`).
+ */
+export function resolveAgentOpenAction(handleOrTerminal, { room = null, agents = [], terminals = [], panes = [] } = {}) {
+  const key = String(handleOrTerminal ?? "").replace(/^@+/, "").toLowerCase();
+  if (!key) return { action: "focus", terminal: null };
+  const target = agents.find(a =>
+    a.terminal?.toLowerCase() === key ||
+    a.handle?.toLowerCase() === key ||
+    a.spaceName?.toLowerCase() === key,
+  ) ?? null;
+  const termObj = target
+    ? (terminals.find(t => t.address === target.terminal) ?? null)
+    : (terminals.find(t => t.address?.toLowerCase() === key) ?? null);
+  const builtinCfgTerm = room?.mode === "builtin" ? (room.builtin_agent?.terminal ?? null) : null;
+  const matchesBuiltinCfg = Boolean(builtinCfgTerm && builtinCfgTerm.toLowerCase() === key);
+  const termAddr = target?.terminal ?? termObj?.address ?? (matchesBuiltinCfg ? builtinCfgTerm : null);
+
+  const isBuiltin = Boolean(
+    target?.builtinRoom ||
+    termObj?.labels?.["herdr.chat.builtin"] ||
+    (termAddr && builtinCfgTerm && termAddr.toLowerCase() === builtinCfgTerm.toLowerCase()),
+  );
+  if (termAddr && isBuiltin) {
+    const hasPane = panes.some(p => p.terminal === termAddr);
+    if (!hasPane) return { action: "peek", terminal: termAddr };
+  }
+  return { action: "focus", terminal: termAddr };
 }
