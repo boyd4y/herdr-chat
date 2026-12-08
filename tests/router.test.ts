@@ -160,3 +160,65 @@ test("unmatched @words in agent prose do not emit notices, while human typos do"
   expect(res[0]?.state).toBe("not_found");
   expect(loadRoom("prose", home).notices?.[0]?.text).toBe("No live agent matched @nonexistent_agent");
 }));
+
+test("a follow-up @mention queued while the agent works is still delivered after it replies to the first", () => withTempHome(home => {
+  const tCc = makeTerminal({ address: "t-cc", status: { app: "codex", state: "idle" }, labels: { where: "cc / 1" } });
+  const { client, sent } = fakeHc([tCc]);
+  createRoom("followup", { home });
+
+  // #1 first @mention -> delivered; the agent starts working.
+  appendMessage("followup", { text: "@cc please check the build", from: "you", fromType: "human", home });
+  expect(routeRoom("followup", client, { home }).map(o => o.state)).toEqual(["delivered"]);
+  tCc.status = { app: "codex", state: "working" };
+
+  // #2 follow-up while busy -> queued.
+  appendMessage("followup", { text: "@cc also check the tests", from: "you", fromType: "human", home });
+  expect(routeRoom("followup", client, { home }).map(o => o.state)).toEqual(["queued"]);
+
+  // #3 the agent answers #1, then goes done: #2 must still reach it, without echoing #3.
+  appendMessage("followup", { text: "Build is green", from: "cc", fromType: "agent", fromTerminal: "t-cc", home });
+  expect(loadRoom("followup", home).members["t-cc"]?.last_read_seq).toBe(1);
+  tCc.status = { app: "codex", state: "done" };
+  expect(routeRoom("followup", client, { home })).toEqual([
+    { room: "followup", terminal: "t-cc", alias: "cc", state: "delivered", seq: 3 },
+  ]);
+  expect(sent).toHaveLength(2);
+  expect(sent[1]!.text).toContain("#2");
+  expect(sent[1]!.text).toContain("also check the tests");
+  expect(sent[1]!.text).not.toContain("Build is green");
+
+  // Nothing is delivered twice, and a reply with nothing in between advances the cursor.
+  expect(routeRoom("followup", client, { home })).toEqual([]);
+  appendMessage("followup", { text: "Tests pass too", from: "cc", fromType: "agent", fromTerminal: "t-cc", home });
+  expect(loadRoom("followup", home).members["t-cc"]?.last_read_seq).toBe(4);
+  expect(routeRoom("followup", client, { home })).toEqual([]);
+}));
+
+test("an oversized batch keeps the newest instruction visible and names exactly what was left out", () => withTempHome(home => {
+  const tCc = makeTerminal({ address: "t-cc", status: { app: "codex", state: "working" }, labels: { where: "cc / 1" } });
+  const { client, sent } = fakeHc([tCc]);
+  createRoom("big", { home });
+  appendMessage("big", { text: "@cc first: " + "x".repeat(3950), from: "you", fromType: "human", home });
+  appendMessage("big", { text: "@cc correction: use branch release/2", from: "you", fromType: "human", home });
+  expect(routeRoom("big", client, { home }).map(o => o.state)).toEqual(["queued"]);
+
+  tCc.status = { app: "codex", state: "idle" };
+  expect(routeRoom("big", client, { home }).map(o => o.state)).toEqual(["delivered"]);
+  const prompt = sent[0]!.text;
+  expect(prompt).toContain("correction: use branch release/2");
+  expect(prompt).toContain("1 earlier unread message not shown: #1");
+  expect(prompt).toContain("herdr-chat read big --since 0 --until 1 --limit 1");
+  expect(prompt).not.toContain("older messages omitted");
+  expect(routeRoom("big", client, { home })).toEqual([]);
+
+  // A single newest message over budget is cut, with an exact command for its full text.
+  tCc.status = { app: "codex", state: "working" };
+  appendMessage("big", { text: "@cc huge: " + "y".repeat(5000) + " END", from: "you", fromType: "human", home });
+  tCc.status = { app: "codex", state: "idle" };
+  routeRoom("big", client, { home });
+  const cut = sent[1]!.text;
+  expect(cut).toContain("[#3 ");
+  expect(cut).toContain("truncated");
+  expect(cut).toContain("herdr-chat read big --since 2 --until 3 --limit 1");
+  expect(cut).not.toContain(" END");
+}));

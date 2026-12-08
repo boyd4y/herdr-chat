@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  renameRoom,
   appendMessage, clearRoom, createRoom, deleteRoom, joinRoomMember, leaveRoomMember, listRooms, loadRoom,
   markHumanRead, parseMentions, readMessages, resumeRoom, setRoomArchived,
 } from "../src/store.ts";
@@ -36,6 +37,7 @@ test("room CRUD, message appending, unread tracking, and archive lifecycle", () 
   expect(markHumanRead("ccremote-site", undefined, home).human_read_seq).toBe(2);
 
   expect(readMessages("ccremote-site", { since: 1, home }).map(m => m.seq)).toEqual([2]);
+  expect(readMessages("ccremote-site", { since: 0, until: 1, home }).map(m => m.seq)).toEqual([1]);
 
   joinRoomMember("ccremote-site", "t-cc", "cc", { home });
   expect(loadRoom("ccremote-site", home).members["t-cc"]?.alias).toBe("cc");
@@ -96,4 +98,33 @@ test("clearRoom removes messages, resets counters/notices, keeps pinned members,
 
   const fresh = appendMessage("clean-me", { text: "fresh start", from: "you", fromType: "human", home });
   expect(fresh.message.seq).toBe(1);
+}));
+
+test("renameRoom changes only the title and appendMessage records last_message_at", () => withTempHome(home => {
+  createRoom("ops", { home });
+  const renamed = renameRoom("ops", "  Release   ops ", home);
+  expect(renamed.id).toBe("ops");
+  expect(renamed.title).toBe("Release ops");
+  expect(() => renameRoom("ops", "   ", home)).toThrow("cannot be empty");
+  const now = new Date("2026-12-08T06:00:00.000Z");
+  appendMessage("ops", { text: "hi", from: "you", fromType: "human", home, now });
+  expect(loadRoom("ops", home).last_message_at).toBe(now.toISOString());
+}));
+
+test("legacy rooms take last activity from their newest message, and renames never change it", () => withTempHome(home => {
+  createRoom("legacy", { home, now: new Date("2026-12-08T01:00:00.000Z") });
+  appendMessage("legacy", { text: "old", from: "you", fromType: "human", home, now: new Date("2026-12-08T04:00:00.000Z") });
+  // Simulate a record written before last_message_at existed.
+  const meta = join(home, "rooms", "legacy", "room.json");
+  const raw = JSON.parse(readFileSync(meta, "utf8"));
+  delete raw.last_message_at;
+  writeFileSync(meta, JSON.stringify(raw));
+  expect(loadRoom("legacy", home).last_message_at).toBe("2026-12-08T04:00:00.000Z");
+  expect(listRooms({ home }).find(r => r.id === "legacy")?.last_message_at).toBe("2026-12-08T04:00:00.000Z");
+  const renamed = renameRoom("legacy", "Legacy room", home, new Date("2026-12-08T06:00:00.000Z"));
+  expect(renamed.last_message_at).toBe("2026-12-08T04:00:00.000Z");
+  expect(loadRoom("legacy", home).last_message_at).toBe("2026-12-08T04:00:00.000Z");
+  // An empty room has none; the UI then uses created_at.
+  createRoom("empty", { home });
+  expect(loadRoom("empty", home).last_message_at).toBeNull();
 }));

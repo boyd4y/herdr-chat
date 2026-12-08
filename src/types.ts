@@ -26,6 +26,8 @@ export interface RoomRecord {
   title: string;
   created_at: string;
   updated_at: string;
+  /** When the latest message was posted; absent on rooms from before it was tracked. */
+  last_message_at?: string | null;
   archived: boolean;
   last_seq: number;
   max_hops: number;

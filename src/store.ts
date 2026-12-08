@@ -55,7 +55,7 @@ export function listRooms(options: { includeArchived?: boolean; home?: string } 
     const metaPath = roomMetaPath(entry.name, home);
     if (!existsSync(metaPath)) continue;
     try {
-      const record = JSON.parse(readFileSync(metaPath, "utf8")) as RoomRecord;
+      const record = withLastMessageAt(JSON.parse(readFileSync(metaPath, "utf8")) as RoomRecord, home);
       if (!options.includeArchived && record.archived) continue;
       rooms.push(record);
     } catch {
@@ -69,7 +69,25 @@ export function loadRoom(roomId: string, home = chatHome()): RoomRecord {
   const id = assertRoomId(roomId);
   const path = roomMetaPath(id, home);
   if (!existsSync(path)) throw new ChatError(`Room "${id}" not found`);
-  return JSON.parse(readFileSync(path, "utf8")) as RoomRecord;
+  return withLastMessageAt(JSON.parse(readFileSync(path, "utf8")) as RoomRecord, home);
+}
+
+/**
+ * Rooms from before `last_message_at` was tracked get it from their newest
+ * message (null when empty), so "last active" never falls back to
+ * `updated_at`, which renames and deliveries also touch.
+ */
+function withLastMessageAt(room: RoomRecord, home: string): RoomRecord {
+  if (room.last_message_at !== undefined) return room;
+  room.last_message_at = null;
+  try {
+    const raw = readFileSync(roomMessagesPath(room.id, home), "utf8").trimEnd();
+    const last = raw.slice(raw.lastIndexOf("\n") + 1);
+    if (last) room.last_message_at = (JSON.parse(last) as ChatMessage).time ?? null;
+  } catch {
+    // No or unreadable transcript: an empty room.
+  }
+  return room;
 }
 
 export function saveRoom(room: RoomRecord, home = chatHome()): void {
@@ -95,6 +113,7 @@ export function createRoom(
       title: options.title?.trim() || id,
       created_at: now,
       updated_at: now,
+      last_message_at: null,
       archived: false,
       last_seq: 0,
       max_hops: maxHops,
@@ -116,6 +135,20 @@ export function setRoomArchived(roomId: string, archived: boolean, home = chatHo
   return withRoomLock(id, () => {
     const room = loadRoom(id, home);
     room.archived = archived;
+    room.updated_at = now.toISOString();
+    saveRoom(room, home);
+    return room;
+  }, home);
+}
+
+export function renameRoom(roomId: string, title: string, home = chatHome(), now = new Date()): RoomRecord {
+  const id = assertRoomId(roomId);
+  const next = String(title ?? "").replace(/\s+/g, " ").trim();
+  if (!next) throw new ChatError("Room title cannot be empty");
+  if (next.length > 80) throw new ChatError("Room title is too long (max 80 characters)");
+  return withRoomLock(id, () => {
+    const room = loadRoom(id, home);
+    room.title = next;
     room.updated_at = now.toISOString();
     saveRoom(room, home);
     return room;
@@ -239,6 +272,7 @@ export function appendMessage(
 
     room.last_seq = seq;
     room.updated_at = nowIso;
+    room.last_message_at = nowIso;
 
     if (input.fromType === "human") {
       room.hop_count = 0;
@@ -249,7 +283,10 @@ export function appendMessage(
       if (input.fromTerminal) {
         const member = room.members[input.fromTerminal];
         if (member) {
-          member.last_read_seq = Math.max(member.last_read_seq, seq);
+          // Posting proves the agent saw what was delivered, not messages that
+          // arrived while it was busy: only advance when nothing is in between,
+          // or a queued @mention (e.g. a follow-up) would be skipped for good.
+          if (member.last_read_seq >= seq - 1) member.last_read_seq = seq;
           member.pending_reply = null;
           member.last_error = null;
         } else {
@@ -279,7 +316,7 @@ export function appendMessage(
 
 export function readMessages(
   roomId: string,
-  options: { since?: number; limit?: number; home?: string } = {},
+  options: { since?: number; until?: number; limit?: number; home?: string } = {},
 ): ChatMessage[] {
   const home = options.home ?? chatHome();
   const id = assertRoomId(roomId);
@@ -299,6 +336,9 @@ export function readMessages(
   }
   if (options.since !== undefined) {
     items = items.filter(msg => msg.seq > options.since!);
+  }
+  if (options.until !== undefined) {
+    items = items.filter(msg => msg.seq <= options.until!);
   }
   if (options.limit !== undefined && options.limit > 0 && items.length > options.limit) {
     items = items.slice(-options.limit);

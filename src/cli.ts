@@ -8,16 +8,16 @@ import { chatHome, daemonLogPath } from "./paths.ts";
 import { deleteRoomDoc, routeRoom, syncRoomDoc, syncRoomsIndexDoc } from "./router.ts";
 import {
   appendMessage, ChatError, clearRoom, createRoom, deleteRoom, joinRoomMember, leaveRoomMember, listRooms,
-  loadRoom, markHumanRead, readMessages, resumeRoom, setRoomArchived,
+  loadRoom, markHumanRead, readMessages, renameRoom, resumeRoom, setRoomArchived,
 } from "./store.ts";
 import { runChatTui } from "./tui.ts";
 
 const USAGE = `herdr-chat · Zero-registration group chat for live Herdr Core agents
 
 Usage:
-  herdr-chat room <create|ls|show|join|leave|archive|unarchive|resume|clear|delete> [...]
+  herdr-chat room <create|ls|show|rename|join|leave|archive|unarchive|resume|clear|delete> [...]
   herdr-chat post <room> <message> [--from NAME] [--json]
-  herdr-chat read <room> [--since SEQ] [--limit N] [--mark-read] [--json]
+  herdr-chat read <room> [--since SEQ] [--until SEQ] [--limit N] [--mark-read] [--json]
   herdr-chat clear <room> [--json]
   herdr-chat agents [--json]
   herdr-chat daemon <start|stop|status|logs> [--json]
@@ -156,6 +156,16 @@ async function cmdRoom(args: string[]): Promise<number> {
       syncRoomsIndexDoc(hc, home);
       return printOut(p, updated, `Removed ${target} from #${id}`);
     }
+    case "rename": {
+      const p = parseArgs(rest, []);
+      const [id, ...words] = p.pos;
+      if (!id || !words.length) throw new ChatError("Usage: herdr-chat room rename <id> <title>");
+      const updated = renameRoom(id, words.join(" "), home);
+      const hc = realHcClient();
+      syncRoomDoc(updated, hc, home);
+      syncRoomsIndexDoc(hc, home);
+      return printOut(p, updated, `Renamed #${id} to "${updated.title}"`);
+    }
     case "archive":
     case "unarchive": {
       const p = parseArgs(rest, []);
@@ -260,14 +270,15 @@ async function cmdPost(args: string[]): Promise<number> {
 }
 
 function cmdRead(args: string[]): number {
-  const p = parseArgs(args, ["since", "limit"]);
+  const p = parseArgs(args, ["since", "until", "limit"]);
   const roomId = p.pos[0];
-  if (!roomId) throw new ChatError("Usage: herdr-chat read <room> [--since SEQ] [--limit N]");
+  if (!roomId) throw new ChatError("Usage: herdr-chat read <room> [--since SEQ] [--until SEQ] [--limit N]");
   const home = chatHome();
   const room = loadRoom(roomId, home);
   const since = p.values.has("since") ? Number(p.values.get("since")) : undefined;
   const limit = p.values.has("limit") ? Number(p.values.get("limit")) : 30;
-  const messages = readMessages(roomId, { since, limit, home });
+  const until = p.values.has("until") ? Number(p.values.get("until")) : undefined;
+  const messages = readMessages(roomId, { since, until, limit, home });
   if (p.flags.has("mark-read")) markHumanRead(roomId, undefined, home);
   const formatTime = (iso: string): string => {
     const d = new Date(iso);

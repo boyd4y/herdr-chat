@@ -173,7 +173,7 @@ herdr-chat room clear <id> [--json]           # shorthand: herdr-chat clear <id>
 herdr-chat room delete <id> [--json]          # alias: rm
 
 herdr-chat post <room> <message> [--from NAME] [--human] [--no-route] [--json]
-herdr-chat read <room> [--since SEQ] [--limit N] [--mark-read] [--json]
+herdr-chat read <room> [--since SEQ] [--until SEQ] [--limit N] [--mark-read] [--json]
 herdr-chat agents [--json]
 herdr-chat daemon <start|stop|status|logs> [--json]
 herdr-chat tui [room]

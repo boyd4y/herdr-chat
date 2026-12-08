@@ -24,20 +24,50 @@ function shortTime(iso: string): string {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+const TRUNCATED_TEXT_CHARS = 1200;
+
+/** An exact `herdr-chat read` range, inclusive of both sequence numbers. */
+function readCommand(roomId: string, fromSeq: number, toSeq: number): string {
+  return `herdr-chat read ${roomId} --since ${fromSeq - 1} --until ${toSeq} --limit ${toSeq - fromSeq + 1}`;
+}
+
+/**
+ * Builds the wake-up prompt for one batch of unread messages. The newest
+ * messages always make it in (they carry the latest instruction): the budget
+ * is spent from newest to oldest, a single oversized message is cut with its
+ * own read command, and whatever does not fit is named explicitly — exact
+ * sequence numbers and the `herdr-chat read` range — never silently dropped,
+ * because the whole batch is marked delivered.
+ */
 export function buildChatPrompt(room: RoomRecord, unread: ChatMessage[], targetAlias: string): string {
-  const slice = unread.slice(-MAX_PROMPT_MESSAGES);
-  const lines: string[] = [];
-  let totalChars = 0;
-  for (const msg of slice) {
+  const lineFor = (msg: ChatMessage, text: string) => {
     const sender = msg.from_type === "human" ? "you" : `@${msg.from}`;
-    const line = `- [#${msg.seq} ${shortTime(msg.time)}] ${sender}: ${msg.text}`;
-    if (totalChars + line.length > MAX_PROMPT_CHARS && lines.length > 0) {
-      lines.unshift(`... (${slice.length - lines.length} older messages omitted; run "herdr-chat read ${room.id}" for full history)`);
-      break;
+    return `- [#${msg.seq} ${shortTime(msg.time)}] ${sender}: ${text}`;
+  };
+  const picked: string[] = [];
+  let totalChars = 0;
+  let firstIncluded = unread.length;
+  for (let i = unread.length - 1; i >= 0 && unread.length - i <= MAX_PROMPT_MESSAGES; i--) {
+    const msg = unread[i]!;
+    let line = lineFor(msg, msg.text);
+    if (totalChars + line.length > MAX_PROMPT_CHARS) {
+      if (picked.length > 0) break;
+      // The newest message alone is over budget: show its start and how to read it whole.
+      const cut = msg.text.slice(0, TRUNCATED_TEXT_CHARS);
+      line = lineFor(msg, `${cut}… [truncated ${msg.text.length - cut.length} chars; full text: ${readCommand(room.id, msg.seq, msg.seq)}]`);
     }
-    lines.push(line);
+    picked.unshift(line);
     totalChars += line.length;
+    firstIncluded = i;
   }
+  const omitted = unread.slice(0, firstIncluded);
+  const lines = omitted.length
+    ? [
+        `- (${omitted.length} earlier unread message${omitted.length === 1 ? "" : "s"} not shown: ${omitted.length <= 10 ? omitted.map(m => `#${m.seq}`).join(", ") : `#${omitted[0]!.seq}–#${omitted[omitted.length - 1]!.seq}`}. ` +
+          `Read them with: ${readCommand(room.id, omitted[0]!.seq, omitted[omitted.length - 1]!.seq)})`,
+        ...picked,
+      ]
+    : picked;
   return [
     `[herdr-chat · #${room.id}] You (@${targetAlias}) were mentioned in group chat "${room.title}".`,
     `Unread messages (${unread.length}):`,
@@ -222,7 +252,10 @@ function routeRoomLocked(
         continue;
       }
 
-      const unread = messages.filter(m => m.seq > cursor);
+      // The agent's own posts may sit past its cursor (it replied while a
+      // follow-up was queued); never echo them back to it.
+      const self = agent.terminal.toLowerCase();
+      const unread = messages.filter(m => m.seq > cursor && m.from_terminal?.toLowerCase() !== self);
       if (!unread.length) continue;
       deliveries.push({
         terminal: agent.terminal,
