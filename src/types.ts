@@ -30,6 +30,8 @@ export interface RoomRecord {
   last_message_at?: string | null;
   archived: boolean;
   last_seq: number;
+  /** Monotonic generation incremented on every `clearRoom` so clients detect clear+repost even across bursts. */
+  history_gen?: number;
   max_hops: number;
   hop_count: number;
   paused: boolean;

@@ -360,6 +360,8 @@ export function clearRoom(
     const cleared = room.last_seq;
     atomicWrite(roomMessagesPath(id, home), "");
     room.last_seq = 0;
+    room.history_gen = (room.history_gen ?? 0) + 1;
+    room.last_message_at = null;
     room.human_read_seq = 0;
     room.hop_count = 0;
     room.paused = false;

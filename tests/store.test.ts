@@ -88,6 +88,8 @@ test("clearRoom removes messages, resets counters/notices, keeps pinned members,
   const res = clearRoom("clean-me", home);
   expect(res.cleared_messages).toBe(3);
   expect(res.room.last_seq).toBe(0);
+  expect(res.room.history_gen).toBe(1);
+  expect(res.room.last_message_at).toBeNull();
   expect(res.room.human_read_seq).toBe(0);
   expect(res.room.hop_count).toBe(0);
   expect(res.room.paused).toBe(false);

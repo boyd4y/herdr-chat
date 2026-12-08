@@ -7,14 +7,16 @@ import { View, div, image, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, Scrollbar, TextView, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import {
   agents as herdrAgents, checking, closeOverlay, exec, focused, layout, openOverlay,
-  panes, pickFiles, props, run, setShared, shared, spaces, terminals, theme, watchFolder, window,
+  panes, pickFiles, props, run, setShared, settings, shared, spaces, terminals, theme, watchFolder, window,
 } from "herdr";
 import {
-  activeMemberSignals, chatArgv, compactAge, composeMessageWithFiles, fileBaseName,
-  filterMentionCandidates, formatLocalTime, enterCandidateFor, failedDraftDisposition, formatMessageMarkdown, settledRoomId, isImagePath,
-  liveAgentsFromHerdr, memberNoReplyHint, mentionQueryAtCursor,
-  mergeAttachedFiles, prioritizeRoomMembers, resolveComposerEnter, roomLastActive, roomStatus, stepIndex, unreadCount,
+  activeMemberSignals, applyRefreshPage, chatArgv, compactAge, composeMessageWithFiles, fileBaseName,
+  filterMentionCandidates, findViewportBottomSeq, formatLocalTime, enterCandidateFor, failedDraftDisposition, formatMessageMarkdown, isNearBottom, settledRoomId, isImagePath,
+  liveAgentsFromHerdr, measuredPrependDelta, memberNoReplyHint, mentionQueryAtCursor,
+  mergeAttachedFiles, mergeMessages, prioritizeRoomMembers, resolveComposerEnter, roomLastActive, roomStatus, sameMessageGroup, scrollPinTop, shouldLoadOlder, sliceHistoryPage, stepIndex, unreadCount, unzoomPx,
 } from "./model.js";
+
+const MESSAGE_PAGE_SIZE = 30;
 
 const STAGE_STACK = "stage";
 const PICKER_CONTEXT = "HerdrChatPicker";
@@ -61,13 +63,6 @@ async function runChatCli(args) {
   return res.stdout;
 }
 
-function sameGroup(prev, cur) {
-  if (!prev || !cur) return false;
-  if (prev.from !== cur.from || prev.from_type !== cur.from_type) return false;
-  const a = Date.parse(prev.time), b = Date.parse(cur.time);
-  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(b - a) < 3 * 60 * 1000;
-}
-
 export default class HerdrChat extends View {
   init(_props, cx) {
     const p = props() ?? {};
@@ -82,6 +77,24 @@ export default class HerdrChat extends View {
     this.handle = cx.focus_handle();
     this.rooms = [];
     this.messages = [];
+    this.messagesRoomId = null;
+    this.messagesHistoryGen = 0;
+    this.hasMoreOlder = false;
+    this.loadingOlder = false;
+    this.hasNewerGap = false;
+    this.refreshInFlight = false;
+    this.refreshQueued = false;
+    this.roomLoadGen = 0;
+    this.scrollGen = 0;
+    this.pendingScroll = null;
+    this.prependPin = null;
+    this.scrollPinY = null;
+    this.forceScrollBottom = false;
+    this.stickToBottomOnResize = true;
+    this.scrolledUp = false;
+    this.wasChatActive = false;
+    this.msgHeights = new Map();
+    this.topBannerHeight = 36;
     this.activeRoom = null;
     this.loadingRoomId = null;
     this.lastRev = Number(shared("herdr-chat.rev")) || 0;
@@ -312,10 +325,166 @@ export default class HerdrChat extends View {
     });
   }
 
+  scrollPosition() {
+    if (!this.scroll) return null;
+    try {
+      return {
+        offset: this.scroll.offset(),
+        content: this.scroll.content_size(),
+        viewport: this.scroll.viewport_size(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  cancelPrependPin() {
+    this.prependPin = null;
+    this.scrollPinY = null;
+    // Clear any unconsumed prepend-driven scroll ("item" / "pin") while keeping explicit "bottom" requests intact.
+    if (this.pendingScroll && this.pendingScroll.kind !== "bottom") {
+      this.pendingScroll = null;
+    }
+  }
+
+  /** Invalidates both any scheduled prepend pin AND any in-flight loadOlder. */
+  invalidateScrollIntent() {
+    this.scrollGen++;
+    this.cancelPrependPin();
+  }
+
+  requestScrollBottom({ force = false } = {}) {
+    this.invalidateScrollIntent();
+    this.pendingScroll = { kind: "bottom" };
+    this.scrolledUp = false;
+    if (force) {
+      this.forceScrollBottom = true;
+      this.stickToBottomOnResize = true;
+    }
+  }
+
+  jumpToLatest(cx, { notify = true } = {}) {
+    this.invalidateScrollIntent();
+    if (this.hasNewerGap) {
+      this.hasNewerGap = false;
+      this.messages = [];
+      this.msgHeights.clear();
+      this.roomLoadGen++;
+      this.loadingOlder = false;
+      this.requestScrollBottom({ force: true });
+      if (notify) cx.notify();
+      cx.spawn(async cx => { await this.refresh(cx); });
+      return;
+    }
+    this.requestScrollBottom({ force: true });
+    if (notify) cx.notify();
+  }
+
+  applyMeasuredPrependPin(cx) {
+    const pin = this.prependPin;
+    if (!pin || pin.pendingSeqs.size > 0) return;
+    this.prependPin = null;
+    if (this.closed || pin.gen !== this.roomLoadGen || pin.scrollGen !== this.scrollGen || this.activeRoom?.id !== pin.roomId) return;
+    const addedH = measuredPrependDelta(pin.added, this.msgHeights, {
+      gap: 2,
+      prevFirst: pin.prevFirst,
+      prevFirstOldH: pin.prevFirstOldH,
+      beforeTopBannerH: pin.beforeTopBannerH,
+      afterTopBannerH: this.topBannerHeight,
+    });
+    if (!(addedH > 0)) return;
+    const nowPos = this.scrollPosition();
+    if (!nowPos || !(nowPos.viewport.height > 0)) return;
+    const maxOffset = Math.max(0, nowPos.content.height - nowPos.viewport.height);
+    const targetY = Math.max(0, Math.min(pin.oldOffsetY + addedH, maxOffset));
+    const pinY = scrollPinTop(nowPos.offset.y, targetY, nowPos.viewport.height);
+    if (pinY === null) return;
+    this.scrollPinY = pinY;
+    this.pendingScroll = { kind: "pin", scrollGen: pin.scrollGen };
+    cx.notify();
+  }
+
+  async loadOlder(cx) {
+    if (this.closed || this.loadingOlder || !this.hasMoreOlder || !this.activeRoom || !this.messages.length) return;
+    const roomId = this.activeRoom.id;
+    const prevFirst = this.messages[0];
+    const oldestSeq = prevFirst.seq;
+    if (oldestSeq <= 1) {
+      this.hasMoreOlder = false;
+      cx.notify();
+      return;
+    }
+    const gen = this.roomLoadGen;
+    const scrollGen = this.scrollGen;
+    this.loadingOlder = true;
+    this.stickToBottomOnResize = false;
+    cx.notify();
+    try {
+      const raw = await runChatCli([
+        "read", roomId, "--until", String(oldestSeq - 1), "--limit", String(MESSAGE_PAGE_SIZE + 1), "--json",
+      ]);
+      // Discard if room changed or a newer scroll intent (Latest / downward scroll)
+      // superseded this in-flight older-page request.
+      if (this.closed || gen !== this.roomLoadGen || scrollGen !== this.scrollGen || this.activeRoom?.id !== roomId) return;
+      const data = JSON.parse(raw);
+      const page = sliceHistoryPage(data.messages ?? [], MESSAGE_PAGE_SIZE);
+      const beforeTopBannerH = this.topBannerHeight;
+      const prevFirstOldH = this.msgHeights.get(prevFirst.seq);
+      this.hasMoreOlder = page.hasMore;
+      if (page.items.length > 0) {
+        // Frame 1: rough anchor to the bottom-most visible message so we don't
+        // jump to #1 while layout measures the prepended rows.
+        const beforePos = this.scrollPosition();
+        const anchorSeq = findViewportBottomSeq(this.messages, this.msgHeights, beforePos, {
+          topOffset: 18 + beforeTopBannerH,
+          gap: 2,
+        }) ?? oldestSeq;
+        this.messages = mergeMessages(page.items, this.messages);
+        this.pendingScroll = { kind: "item", seq: anchorSeq, scrollGen };
+        // Event-driven exact correction: wait for every newly prepended row
+        // (and prevFirst if it became grouped and shrank) to report its layout
+        // height via on_size_change, then place a 1px pin.
+        const pendingSeqs = new Set(page.items.map(m => m.seq));
+        if (sameMessageGroup(page.items[page.items.length - 1], prevFirst)) {
+          pendingSeqs.add(prevFirst.seq);
+        }
+        this.scrollPinY = null;
+        this.prependPin = beforePos && beforePos.viewport.height > 0 ? {
+          gen,
+          scrollGen,
+          roomId,
+          oldOffsetY: beforePos.offset.y,
+          added: page.items,
+          prevFirst,
+          prevFirstOldH,
+          beforeTopBannerH,
+          pendingSeqs,
+        } : null;
+      }
+    } catch (err) {
+      if (gen === this.roomLoadGen && scrollGen === this.scrollGen) {
+        this.error = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (gen === this.roomLoadGen) {
+        this.loadingOlder = false;
+        if (!this.closed) cx.notify();
+      }
+    }
+  }
+
   async refresh(cx) {
     if (this.closed) return;
+    // Serialize refreshes per view so concurrent same-room responses can never
+    // arrive out of order and look like a room clear.
+    if (this.refreshInFlight) {
+      this.refreshQueued = true;
+      return;
+    }
+    this.refreshInFlight = true;
     try {
       const roomsJson = await runChatCli(["room", "ls", "--json"]);
+      if (this.closed) return;
       this.rooms = JSON.parse(roomsJson);
       this.error = null;
       const selected = shared("herdr-chat.room");
@@ -325,12 +494,34 @@ export default class HerdrChat extends View {
       if (currentId !== selected) setShared("herdr-chat.room", currentId);
       if (!this.sidebarMode && currentId) {
         const prevRoomId = this.activeRoom?.id ?? null;
+        const switching = this.messagesRoomId !== currentId;
+        const initialLoad = switching || this.messages.length === 0;
+        const gen = switching ? ++this.roomLoadGen : this.roomLoadGen;
+        if (switching) {
+          this.messagesRoomId = currentId;
+          this.messages = [];
+          this.msgHeights.clear();
+          this.invalidateScrollIntent();
+          this.loadingOlder = false;
+          this.hasMoreOlder = false;
+          this.hasNewerGap = false;
+          this.scrolledUp = false;
+          this.forceScrollBottom = true;
+        }
+        const lastLoadedSeq = initialLoad ? 0 : this.messages[this.messages.length - 1].seq;
+
         this.loadingRoomId = currentId;
         // Only what is actually on screen counts as read (not a minimised or
         // background window); renderStage catches up when it is seen again.
         const markRead = isChatInView();
-        const readArgs = ["read", currentId, "--limit", "80", "--json", ...(markRead ? ["--mark-read"] : [])];
+        // Incremental reads overlap by 1 message (`lastLoadedSeq - 1`) so we can
+        // verify its stable id and catch clear+repost with reused seq numbers.
+        const readArgs = initialLoad
+          ? ["read", currentId, "--limit", String(MESSAGE_PAGE_SIZE + 1), "--json", ...(markRead ? ["--mark-read"] : [])]
+          : ["read", currentId, "--since", String(Math.max(0, lastLoadedSeq - 1)), "--limit", String(MESSAGE_PAGE_SIZE + 2), "--json", ...(markRead ? ["--mark-read"] : [])];
         const data = JSON.parse(await runChatCli(readArgs));
+        if (this.closed || gen !== this.roomLoadGen) return;
+
         // read returns the room as loaded, before --mark-read wrote it: reflect it,
         // and let the sidebar's persisted unread dots catch up.
         if (markRead && data.room && unreadCount(data.room) > 0) {
@@ -338,24 +529,95 @@ export default class HerdrChat extends View {
           bumpChatRev();
         }
         this.activeRoom = data.room;
-        const prevCount = this.messages.length;
-        this.messages = data.messages ?? [];
-        this.loadingRoomId = null;
-        if (this.messages.length > prevCount && this.messages.length > 0) {
-          this.scroll?.scroll_to_item(this.messages.length - 1);
+
+        // Check actual live scroll position right now (covers scrollbar drags too).
+        const atBottom = initialLoad || this.forceScrollBottom || isNearBottom(this.scrollPosition());
+
+        if (initialLoad) {
+          const page = sliceHistoryPage(data.messages ?? [], MESSAGE_PAGE_SIZE);
+          this.messages = page.items;
+          this.messagesHistoryGen = Number(data.room?.history_gen) || 0;
+          this.hasMoreOlder = page.hasMore;
+          this.hasNewerGap = false;
+          this.forceScrollBottom = false;
+          this.requestScrollBottom({ force: false });
+          this.stickToBottomOnResize = true;
+        } else {
+          const roomHistoryGen = Number(data.room?.history_gen) || 0;
+          const applied = applyRefreshPage(this.messages, data.messages ?? [], data.room?.last_seq ?? 0, MESSAGE_PAGE_SIZE, {
+            atBottom,
+            prevHistoryGen: this.messagesHistoryGen,
+            historyGen: roomHistoryGen,
+          });
+          if (applied.reset) {
+            this.roomLoadGen++;
+            this.loadingOlder = false;
+            this.invalidateScrollIntent();
+            this.msgHeights.clear();
+            this.messagesHistoryGen = roomHistoryGen;
+          }
+          if (applied.needReload) {
+            const reloadGen = this.roomLoadGen;
+            const fullRaw = JSON.parse(await runChatCli([
+              "read", currentId, "--limit", String(MESSAGE_PAGE_SIZE + 1), "--json",
+            ]));
+            if (this.closed || reloadGen !== this.roomLoadGen) return;
+            const page = sliceHistoryPage(fullRaw.messages ?? [], MESSAGE_PAGE_SIZE);
+            this.messages = page.items;
+            this.messagesHistoryGen = Number(fullRaw.room?.history_gen) || roomHistoryGen;
+            this.hasMoreOlder = page.hasMore;
+            this.hasNewerGap = false;
+            this.forceScrollBottom = false;
+            this.requestScrollBottom({ force: false });
+            this.stickToBottomOnResize = true;
+          } else if (applied.newerGap) {
+            this.hasNewerGap = true;
+            this.scrolledUp = true;
+          } else {
+            this.messages = applied.messages;
+            if (applied.hasMore !== null) this.hasMoreOlder = applied.hasMore;
+            this.hasNewerGap = false;
+            if (applied.reset) {
+              this.forceScrollBottom = false;
+              this.requestScrollBottom({ force: false });
+              this.stickToBottomOnResize = true;
+            } else if (applied.added > 0) {
+              if (atBottom) {
+                this.forceScrollBottom = false;
+                this.requestScrollBottom({ force: false });
+              } else {
+                this.scrolledUp = true;
+              }
+            }
+          }
         }
+        if (this.loadingRoomId === currentId) this.loadingRoomId = null;
         if (prevRoomId !== currentId && isChatActive()) {
           this.composer?.focus();
         }
       } else {
         this.activeRoom = this.rooms.find(r => r.id === currentId) ?? null;
-        if (!currentId) this.messages = [];
+        if (!currentId) {
+          this.messages = [];
+          this.msgHeights.clear();
+          this.messagesRoomId = null;
+          this.hasMoreOlder = false;
+          this.loadingOlder = false;
+          this.hasNewerGap = false;
+          this.scrolledUp = false;
+        }
       }
     } catch (err) {
       this.loadingRoomId = null;
       this.error = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.refreshInFlight = false;
+      if (!this.closed) cx.notify();
+      if (this.refreshQueued && !this.closed) {
+        this.refreshQueued = false;
+        cx.spawn(async cx => { await this.refresh(cx); });
+      }
     }
-    if (!this.closed) cx.notify();
   }
 
   openRoom(roomId, cx) {
@@ -734,6 +996,7 @@ export default class HerdrChat extends View {
     try {
       await runChatCli(["post", "--human", "--json", "--", payload.roomId, payload.text]);
       this.daemonOffline = false;
+      this.requestScrollBottom({ force: true });
       bumpChatRev();
       await this.refresh(cx);
       this.composer?.focus();
@@ -956,6 +1219,15 @@ export default class HerdrChat extends View {
     this.syncRevision(cx);
 
     const selectedId = shared("herdr-chat.room");
+    const chatNow = isChatActive();
+    if (chatNow && !this.wasChatActive && this.messages.length > 0) {
+      if (this.hasNewerGap) {
+        this.jumpToLatest(cx, { notify: false });
+      } else {
+        this.requestScrollBottom({ force: true });
+      }
+    }
+    this.wasChatActive = chatNow;
     if (typeof selectedId === "string" && selectedId && this.activeRoom?.id !== selectedId && this.loadingRoomId !== selectedId && !this.busy) {
       this.loadingRoomId = selectedId;
       cx.spawn(async cx => { await this.refresh(cx); });
@@ -999,6 +1271,153 @@ export default class HerdrChat extends View {
 
     const unsent = this.unsentDrafts?.get(room.id) ?? [];
     const pickerContext = !this.mentionHit ? null : candidates.length > 0 ? PICKER_CONTEXT : PICKER_EMPTY_CONTEXT;
+
+    // Build direct children of `chat-messages` so ScrollHandle.scroll_to_item
+    // targets individual messages, the top loader, or the bottom sentinel.
+    const streamChildren = [];
+    if (!this.messages.length) {
+      streamChildren.push(
+        v_flex().w_full().max_w(780).mx("auto").flex_none().py(44).px(20).gap(14).items_center().text_center()
+          .child(div().size(44).rounded(12).bg(roomTint(room.id))
+            .flex().items_center().justify_center().text_size(20).font_bold().text_color("#ffffff").child("#"))
+          .child(v_flex().gap(4).items_center()
+            .child(div().text_size(16).font_semibold().text_color(t.foreground).child(`Welcome to #${room.title || room.id}`))
+            .child(div().max_w(440).text_size(12.5).line_height(1.5).text_color(t.muted)
+              .child("Mention any live Herdr agent with @ to start cross-project collaboration. Use ↑/↓ and Enter or Tab to pick agents.")))
+          .when(agents.length > 0, box => box.child(
+            v_flex().mt(4).gap(8).items_center()
+              .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("LIVE AGENTS AVAILABLE NOW"))
+              .child(h_flex().gap(6).flex_wrap().justify_center().max_w(580)
+                .children(agents.slice(0, 8).map(agent =>
+                  h_flex().id(`quick-${agent.terminal}`).h(28).px(10).gap(6).rounded(99).bg(t.surface).border_1().border_color(t.border)
+                    .items_center().cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent))
+                    .tooltip(`${agent.spaceName ?? ""} · @${agent.handle}`)
+                    .on_click((_e, cx) => this.insertMention(agent, cx))
+                    .child(this.agentIcon(agent, t, 14))
+                    .child(div().max_w(160).truncate().text_size(12).font_medium().text_color(t.foreground).child(agent.displayName || `@${agent.handle}`))
+                    .child(this.statusGlyph(agent.status, t)),
+                ))),
+          )),
+      );
+    } else {
+      // Index 0: top history status / manual trigger for scrollbar-drag users.
+      streamChildren.push(
+        (this.hasMoreOlder
+          ? h_flex().id("chat-top-banner").w_full().max_w(780).mx("auto").flex_none().pb(10).justify_center()
+              .child(h_flex().id("chat-load-older").h(26).px(12).gap(6).rounded(99).bg(t.surface).border_1().border_color(t.border)
+                .items_center().cursor_pointer().text_size(11.5).text_color(t.muted)
+                .when(!this.loadingOlder, el => el.hover(s => s.bg(t.hover).text_color(t.foreground)))
+                .on_click((_e, cx) => { cx.spawn(async cx => { await this.loadOlder(cx); }); })
+                .when(this.loadingOlder, el => el.child(svg(ICON("spinner")).size(11).flex_none().text_color(t.working).spin(900)))
+                .child(this.loadingOlder ? "Loading earlier messages…" : "Load earlier messages"))
+          : h_flex().id("chat-top-banner").w_full().max_w(780).mx("auto").flex_none().pb(10).justify_center()
+              .child(div().text_size(11).text_color(t.dim).child(`Beginning of #${room.title || room.id}`)))
+          .on_size_change(size => { if (size?.height > 0) this.topBannerHeight = unzoomPx(size.height, settings()?.zoom); }),
+      );
+      // Indices 1 .. this.messages.length: one direct child per message.
+      for (let idx = 0; idx < this.messages.length; idx++) {
+        const msg = this.messages[idx];
+        const grouped = sameMessageGroup(this.messages[idx - 1], msg);
+        const isHuman = msg.from_type === "human";
+        const liveSender = msg.from_terminal ? byTerminal.get(msg.from_terminal) : null;
+        const senderLabel = isHuman ? "You" : `@${msg.from}`;
+        const hhmm = formatLocalTime(msg.time);
+        const subTag = liveSender ? `${liveSender.app}${liveSender.spaceName ? ` · ${liveSender.spaceName}` : ""}` : msg.from_terminal;
+        const noMentionHint = isHuman && (!msg.mentions || msg.mentions.length === 0);
+        streamChildren.push(
+          h_flex().id(`msg-${msg.seq}`).w_full().max_w(780).mx("auto").flex_none()
+            .px(10).py(grouped ? 2 : 7).mt(grouped ? 0 : 6).gap(12).items_start().rounded(8)
+            .on_size_change((size, cx) => {
+              if (size?.height > 0) {
+                this.msgHeights.set(msg.seq, unzoomPx(size.height, settings()?.zoom));
+                if (this.prependPin?.pendingSeqs.has(msg.seq)) {
+                  this.prependPin.pendingSeqs.delete(msg.seq);
+                  if (this.prependPin.pendingSeqs.size === 0) {
+                    this.applyMeasuredPrependPin(cx);
+                  }
+                }
+              }
+            })
+            .hover(s => s.bg(t.surface))
+            .child(grouped
+              ? div().w(30).flex_none().pt(3).text_right().text_size(9.5).text_color(t.dim).child(hhmm)
+              : isHuman
+                ? div().size(30).flex_none().rounded(8).bg(t.raised).border_1().border_color(t.border)
+                    .flex().items_center().justify_center().text_size(12).font_semibold().text_color(t.foreground).child("Y")
+                : div().size(30).flex_none().rounded(8).bg(t.surface).border_1().border_color(t.border)
+                    .flex().items_center().justify_center()
+                    .child(this.agentIcon(liveSender ?? { handle: msg.from }, t, 17)))
+            .child(v_flex().flex_1().min_w(0).gap(3)
+              .when(!grouped, col => col.child(
+                h_flex().gap(8).items_center()
+                  .child(div().id(`sender-${msg.seq}`).text_size(13).font_semibold()
+                    .text_color(isHuman ? t.foreground : t.accent)
+                    .when(Boolean(msg.from_terminal), el => el.cursor_pointer().hover(s => s.opacity(0.85))
+                      .on_click(() => this.jumpToAgent(msg.from_terminal)))
+                    .child(senderLabel))
+                  .when(Boolean(subTag), el => el.child(
+                    div().px(6).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(subTag),
+                  ))
+                  .when(noMentionHint, el => el.child(
+                    div().px(6).py(1).rounded(4).bg(t.surface).text_size(10).text_color(t.dim).child("no @mention"),
+                  ))
+                  .child(div().ml("auto").text_size(10.5).text_color(t.dim).child(hhmm)),
+              ))
+              .child(TextView.markdown(`md-${room.id}-${msg.seq}`, formatMessageMarkdown(msg.text))
+                .w_full().text_size(13).line_height(1.55).selectable(true).scrollable(false).raw_html(false)
+                .on_link_click(url => {
+                  if (url.startsWith("mention://")) this.jumpToAgent(url.slice("mention://".length));
+                }))),
+        );
+      }
+      if (signals.length > 0) {
+        streamChildren.push(
+          h_flex().w_full().max_w(780).mx("auto").flex_none().px(10).pt(10).pb(2).gap(8).flex_wrap().items_center()
+            .children(signals.map(sig =>
+              h_flex().id(`sig-${sig.terminal}`).h(26).px(10).gap(6).rounded(99).bg(t.surface)
+                .border_1().border_color(sig.kind === "blocked" ? t.blocked : t.border)
+                .items_center().cursor_pointer().hover(s => s.bg(t.hover))
+                .tooltip("Click to inspect agent terminal")
+                .on_click(() => this.jumpToAgent(sig.terminal))
+                .child(sig.kind === "working"
+                  ? svg(ICON("spinner")).size(12).flex_none().text_color(t.working).spin(900)
+                  : div().size(7).flex_none().rounded(4).bg(sig.kind === "blocked" ? t.blocked : t.working))
+                .child(this.agentIcon(sig.agent, t, 13))
+                .child(div().text_size(11.5).text_color(sig.kind === "blocked" ? t.blocked : t.muted).child(sig.label)),
+            )),
+        );
+      }
+      // Final in-flow direct child: bottom sentinel so scroll_to_item always lands at the very end.
+      streamChildren.push(div().id("chat-bottom-anchor").w_full().h(1).flex_none());
+      if (typeof this.scrollPinY === "number") {
+        const pinY = this.scrollPinY;
+        streamChildren.push(
+          div().id("chat-scroll-pin").absolute().top(pinY).left_0().w(1).h(1)
+            .on_size_change((_size, cx) => {
+              if (this.scrollPinY === pinY) {
+                this.scrollPinY = null;
+                cx.notify();
+              }
+            }),
+        );
+      }
+    }
+
+    if (this.pendingScroll && this.scroll && streamChildren.length > 0) {
+      const req = this.pendingScroll;
+      this.pendingScroll = null;
+      if (req.kind === "bottom") {
+        this.forceScrollBottom = false;
+        const bottomIdx = typeof this.scrollPinY === "number" ? streamChildren.length - 2 : streamChildren.length - 1;
+        this.scroll.scroll_to_item(Math.max(0, bottomIdx));
+      } else if (req.kind === "pin" && req.scrollGen === this.scrollGen && typeof this.scrollPinY === "number") {
+        this.scroll.scroll_to_item(streamChildren.length - 1);
+      } else if (req.kind === "item" && req.scrollGen === this.scrollGen) {
+        const msgIdx = this.messages.findIndex(m => m.seq === req.seq);
+        if (msgIdx >= 0) this.scroll.scroll_to_item(1 + msgIdx);
+      }
+    }
+
     return v_flex().id("chat-stage-root").track_focus(this.handle).size_full().bg(t.background)
       .when(Boolean(pickerContext), el => el.key_context(pickerContext))
       .on_action(`${PICKER_ACTION}picker_prev`, (_e, cx) => this.pickerStep(-1, cx))
@@ -1126,87 +1545,56 @@ export default class HerdrChat extends View {
       .when(Boolean(this.error), el => el.child(
         div().px(20).py(6).text_size(11.5).text_color(t.blocked).child(this.error),
       ))
-      // Centered Message Stream
-      .child(v_flex().id("chat-messages").flex_1().min_h(0).overflow_y_scroll().track_scroll(this.scroll).px(24).py(18)
-        .child(v_flex().w_full().max_w(780).mx("auto").gap(2)
-          .when(!this.messages.length, el => el.child(
-            v_flex().w_full().py(44).px(20).gap(14).items_center().text_center()
-              .child(div().size(44).rounded(12).bg(roomTint(room.id))
-                .flex().items_center().justify_center().text_size(20).font_bold().text_color("#ffffff").child("#"))
-              .child(v_flex().gap(4).items_center()
-                .child(div().text_size(16).font_semibold().text_color(t.foreground).child(`Welcome to #${room.title || room.id}`))
-                .child(div().max_w(440).text_size(12.5).line_height(1.5).text_color(t.muted)
-                  .child("Mention any live Herdr agent with @ to start cross-project collaboration. Use ↑/↓ and Enter or Tab to pick agents.")))
-              .when(agents.length > 0, box => box.child(
-                v_flex().mt(4).gap(8).items_center()
-                  .child(div().text_size(10.5).font_semibold().text_color(t.dim).child("LIVE AGENTS AVAILABLE NOW"))
-                  .child(h_flex().gap(6).flex_wrap().justify_center().max_w(580)
-                    .children(agents.slice(0, 8).map(agent =>
-                      h_flex().id(`quick-${agent.terminal}`).h(28).px(10).gap(6).rounded(99).bg(t.surface).border_1().border_color(t.border)
-                        .items_center().cursor_pointer().hover(s => s.bg(t.hover).border_color(t.accent))
-                        .tooltip(`${agent.spaceName ?? ""} · @${agent.handle}`)
-                        .on_click((_e, cx) => this.insertMention(agent, cx))
-                        .child(this.agentIcon(agent, t, 14))
-                        .child(div().max_w(160).truncate().text_size(12).font_medium().text_color(t.foreground).child(agent.displayName || `@${agent.handle}`))
-                        .child(this.statusGlyph(agent.status, t)),
-                    ))),
-              )),
-          ))
-          .children(this.messages.map((msg, idx) => {
-            const grouped = sameGroup(this.messages[idx - 1], msg);
-            const isHuman = msg.from_type === "human";
-            const liveSender = msg.from_terminal ? byTerminal.get(msg.from_terminal) : null;
-            const senderLabel = isHuman ? "You" : `@${msg.from}`;
-            const hhmm = formatLocalTime(msg.time);
-            const subTag = liveSender ? `${liveSender.app}${liveSender.spaceName ? ` · ${liveSender.spaceName}` : ""}` : msg.from_terminal;
-            const noMentionHint = isHuman && (!msg.mentions || msg.mentions.length === 0);
-            return h_flex().id(`msg-${msg.seq}`).w_full().px(10).py(grouped ? 2 : 7).mt(grouped ? 0 : 6).gap(12).items_start().rounded(8)
-              .hover(s => s.bg(t.surface))
-              .child(grouped
-                ? div().w(30).flex_none().pt(3).text_right().text_size(9.5).text_color(t.dim).child(hhmm)
-                : isHuman
-                  ? div().size(30).flex_none().rounded(8).bg(t.raised).border_1().border_color(t.border)
-                      .flex().items_center().justify_center().text_size(12).font_semibold().text_color(t.foreground).child("Y")
-                  : div().size(30).flex_none().rounded(8).bg(t.surface).border_1().border_color(t.border)
-                      .flex().items_center().justify_center()
-                      .child(this.agentIcon(liveSender ?? { handle: msg.from }, t, 17)))
-              .child(v_flex().flex_1().min_w(0).gap(3)
-                .when(!grouped, col => col.child(
-                  h_flex().gap(8).items_center()
-                    .child(div().id(`sender-${msg.seq}`).text_size(13).font_semibold()
-                      .text_color(isHuman ? t.foreground : t.accent)
-                      .when(Boolean(msg.from_terminal), el => el.cursor_pointer().hover(s => s.opacity(0.85))
-                        .on_click(() => this.jumpToAgent(msg.from_terminal)))
-                      .child(senderLabel))
-                    .when(Boolean(subTag), el => el.child(
-                      div().px(6).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(subTag),
-                    ))
-                    .when(noMentionHint, el => el.child(
-                      div().px(6).py(1).rounded(4).bg(t.surface).text_size(10).text_color(t.dim).child("no @mention"),
-                    ))
-                    .child(div().ml("auto").text_size(10.5).text_color(t.dim).child(hhmm)),
-                ))
-                .child(TextView.markdown(`md-${room.id}-${msg.seq}`, formatMessageMarkdown(msg.text))
-                  .w_full().text_size(13).line_height(1.55).selectable(true).scrollable(false).raw_html(false)
-                  .on_link_click(url => {
-                    if (url.startsWith("mention://")) this.jumpToAgent(url.slice("mention://".length));
-                  })));
-          }))
-          .when(signals.length > 0, list => list.child(
-            h_flex().w_full().px(10).pt(10).pb(2).gap(8).flex_wrap().items_center()
-              .children(signals.map(sig =>
-                h_flex().id(`sig-${sig.terminal}`).h(26).px(10).gap(6).rounded(99).bg(t.surface)
-                  .border_1().border_color(sig.kind === "blocked" ? t.blocked : t.border)
-                  .items_center().cursor_pointer().hover(s => s.bg(t.hover))
-                  .tooltip("Click to inspect agent terminal")
-                  .on_click(() => this.jumpToAgent(sig.terminal))
-                  .child(sig.kind === "working"
-                    ? svg(ICON("spinner")).size(12).flex_none().text_color(t.working).spin(900)
-                    : div().size(7).flex_none().rounded(4).bg(sig.kind === "blocked" ? t.blocked : t.working))
-                  .child(this.agentIcon(sig.agent, t, 13))
-                  .child(div().text_size(11.5).text_color(sig.kind === "blocked" ? t.blocked : t.muted).child(sig.label)),
-              )),
-          ))))
+      // Centered Message Stream (direct children so ScrollHandle.scroll_to_item targets any message)
+      .child(v_flex().relative().flex_1().min_h(0)
+        .child(v_flex().id("chat-messages").absolute().inset_0().overflow_y_scroll().track_scroll(this.scroll).px(24).py(18).gap(2)
+          .on_size_change((_size, cx) => {
+            if (this.stickToBottomOnResize && this.messages.length > 0) {
+              this.stickToBottomOnResize = false;
+              this.pendingScroll = { kind: "bottom" };
+              cx.notify();
+            }
+          })
+          .on_scroll_wheel((e, cx) => {
+            const dy = e?.delta?.y ?? 0;
+            if (dy < 0) {
+              this.invalidateScrollIntent();
+            } else if (dy > 0) {
+              // Same-direction upward momentum must NOT cancel prepend compensation
+              // (that would jump the viewport into the newly prepended page). Fold
+              // the small upward step into `prependPin.oldOffsetY` instead.
+              if (this.prependPin) {
+                this.prependPin.oldOffsetY = Math.max(0, this.prependPin.oldOffsetY - unzoomPx(dy, settings()?.zoom));
+              }
+              this.stickToBottomOnResize = false;
+              this.forceScrollBottom = false;
+            }
+            const pos = this.scrollPosition();
+            if (shouldLoadOlder(pos, dy, {
+              hasMore: this.hasMoreOlder,
+              loading: this.loadingOlder,
+              pendingBottom: this.pendingScroll?.kind === "bottom",
+            })) {
+              cx.spawn(async cx => { await this.loadOlder(cx); });
+            }
+            const nextScrolledUp = this.messages.length > 0 && !isNearBottom(pos);
+            if (nextScrolledUp !== this.scrolledUp) {
+              this.scrolledUp = nextScrolledUp;
+              cx.notify();
+            }
+          })
+          .children(streamChildren))
+        .child(Scrollbar.vertical("chat-messages").viewport_from_layout().absolute().inset_0())
+        .when((this.scrolledUp || this.hasNewerGap) && this.messages.length > 0 && !this.mentionHit, el => el.child(
+          h_flex().id("chat-jump-latest").absolute().bottom(12).right(24).h(28).px(12).gap(6).rounded(99)
+            .bg(t.popover).border_1().border_color(t.border).items_center().cursor_pointer()
+            .text_size(11.5).font_medium().text_color(t.foreground)
+            .hover(s => s.bg(t.hover).border_color(t.accent))
+            .on_click((_e, cx) => {
+              this.jumpToLatest(cx);
+            })
+            .child("↓ Latest"),
+        )))
       // Bottom Centered Composer + Keyboard-Navigable Sliding-Window @mention Picker
       .child(v_flex().w_full().flex_none().px(24).pb(16).pt(6)
         .child(v_flex().w_full().max_w(780).mx("auto").gap(8)

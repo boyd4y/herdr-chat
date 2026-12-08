@@ -566,3 +566,221 @@ export function chatArgv(args) {
     ...args,
   ];
 }
+
+/**
+ * Slices a page fetched with `limit = pageSize + 1` into the page's messages
+ * and whether even older messages exist before it.
+ */
+export function sliceHistoryPage(messages, pageSize = 30) {
+  const list = Array.isArray(messages) ? messages : [];
+  if (list.length > pageSize) {
+    return { items: list.slice(-pageSize), hasMore: true };
+  }
+  return { items: list.slice(), hasMore: false };
+}
+
+/**
+ * Merges two message lists in ascending `seq` order, deduplicating by `seq`
+ * (entries from `incoming` win on collision).
+ */
+export function mergeMessages(existing, incoming) {
+  const bySeq = new Map();
+  for (const m of existing ?? []) {
+    if (m && typeof m.seq === "number") bySeq.set(m.seq, m);
+  }
+  for (const m of incoming ?? []) {
+    if (m && typeof m.seq === "number") bySeq.set(m.seq, m);
+  }
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+/**
+ * Applies an incremental `--since (lastLoadedSeq - 1)` refresh (which includes
+ * 1 overlapping message to verify stable `id` identity against clear+repost)
+ * onto already-loaded messages without dropping older history.
+ *
+ * Detects room clear+repost via `history_gen` (works even across >pageSize
+ * bursts) AND via overlapping message `id` mismatch (checked before the burst
+ * branch so even legacy rooms without `history_gen` catch clear+repost when
+ * the overlap is present).
+ *
+ * When `atBottom` is false and a legitimate burst exceeds `pageSize`, preserves
+ * the user's current reading window and sets `newerGap: true` instead of jumping.
+ */
+export function applyRefreshPage(existing, incoming, roomLastSeq, pageSize = 30, options = {}) {
+  const prev = Array.isArray(existing) ? existing : [];
+  const next = Array.isArray(incoming) ? incoming : [];
+  const atBottom = options.atBottom !== false;
+  const lastLoaded = prev.length > 0 ? prev[prev.length - 1] : null;
+  const lastLoadedSeq = lastLoaded ? lastLoaded.seq : 0;
+  const lastSeq = Number(roomLastSeq) || 0;
+
+  if (options.prevHistoryGen !== undefined && options.historyGen !== undefined && options.historyGen !== options.prevHistoryGen) {
+    return { messages: [], hasMore: false, reset: true, needReload: lastSeq > 0, added: 0, newerGap: false };
+  }
+
+  if (lastSeq < lastLoadedSeq) {
+    return { messages: [], hasMore: false, reset: true, needReload: lastSeq > 0, added: 0, newerGap: false };
+  }
+
+  const overlap = lastLoaded ? next.find(m => m && m.seq === lastLoadedSeq) : null;
+  // Check overlapping id mismatch BEFORE the burst branch so clear+burst never
+  // keeps stale pre-clear messages when the overlap is still in the window.
+  if (lastLoaded && overlap && lastLoaded.id && overlap.id !== lastLoaded.id) {
+    return { messages: [], hasMore: false, reset: true, needReload: lastSeq > 0, added: 0, newerGap: false };
+  }
+
+  // Burst: incoming was requested with `limit = pageSize + 2` (1 overlap + pageSize + 1 sentinel).
+  if (next.length > pageSize + 1) {
+    if (!atBottom) {
+      return { messages: prev, hasMore: null, reset: false, needReload: false, added: 0, newerGap: true };
+    }
+    const items = next.slice(-pageSize);
+    return { messages: items, hasMore: true, reset: true, needReload: false, added: items.length, newerGap: false };
+  }
+
+  if (lastLoaded && !overlap) {
+    return { messages: [], hasMore: false, reset: true, needReload: lastSeq > 0, added: 0, newerGap: false };
+  }
+
+  const addedItems = next.filter(m => m && typeof m.seq === "number" && m.seq > lastLoadedSeq);
+  const merged = mergeMessages(prev, addedItems);
+  return {
+    messages: merged,
+    hasMore: null,
+    reset: false,
+    needReload: false,
+    added: Math.max(0, merged.length - prev.length),
+    newerGap: false,
+  };
+}
+
+/** Converts a host zoomed-px measurement (from `on_size_change`) into layout px. */
+export function unzoomPx(px, zoom) {
+  const z = Number(zoom);
+  return Number.isFinite(z) && z > 0 ? px / z : px;
+}
+
+/** True when two adjacent messages belong to the same sender within 3 minutes. */
+export function sameMessageGroup(prev, cur) {
+  if (!prev || !cur) return false;
+  if (prev.from !== cur.from || prev.from_type !== cur.from_type) return false;
+  const a = Date.parse(prev.time), b = Date.parse(cur.time);
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(b - a) < 3 * 60 * 1000;
+}
+
+/**
+ * Total layout-px height added above the previously-first message's body text
+ * by a batch of prepended messages:
+ * - each prepended row's measured border-box height + per-row `mt` + flex `gap`
+ * - if `prevFirst` becomes grouped under the last prepended row: subtracts its
+ *   dropped `mt(6)` AND adds `prevFirstNewH - prevFirstOldH` (negative when
+ *   the sender header collapses and padding shrinks from 7 to 2)
+ * - top banner height change when `hasMoreOlder` flips (`afterTopBannerH - beforeTopBannerH`)
+ * Completely unaffected by messages or signals added at the bottom of the stream.
+ */
+export function measuredPrependDelta(added, heights, opts = {}) {
+  const list = Array.isArray(added) ? added : [];
+  if (!list.length) return 0;
+  const gap = Number.isFinite(opts.gap) ? opts.gap : 2;
+  const ungroupedMt = Number.isFinite(opts.ungroupedMt) ? opts.ungroupedMt : 6;
+  let total = 0;
+  for (let i = 0; i < list.length; i++) {
+    const msg = list[i];
+    const measured = heights instanceof Map ? heights.get(msg.seq) : heights?.[msg.seq];
+    if (!(Number.isFinite(measured) && measured > 0)) continue;
+    const grouped = i > 0 && sameMessageGroup(list[i - 1], msg);
+    total += measured + (grouped ? 0 : ungroupedMt) + gap;
+  }
+  if (opts.prevFirst && sameMessageGroup(list[list.length - 1], opts.prevFirst)) {
+    total -= ungroupedMt;
+    const oldH = opts.prevFirstOldH;
+    const newH = heights instanceof Map ? heights.get(opts.prevFirst.seq) : heights?.[opts.prevFirst.seq];
+    if (Number.isFinite(oldH) && oldH > 0 && Number.isFinite(newH) && newH > 0) {
+      total += (newH - oldH);
+    }
+  }
+  if (Number.isFinite(opts.beforeTopBannerH) && Number.isFinite(opts.afterTopBannerH)) {
+    total += (opts.afterTopBannerH - opts.beforeTopBannerH);
+  }
+  return Math.max(0, total);
+}
+
+/**
+ * Computes the `top` (in layout px) for a 1px absolute pin inside a scroll
+ * container so `ScrollHandle.scroll_to_item(pinIndex)` moves `offset().y` from
+ * `currentOffsetY` to `targetOffsetY` with 1px precision (even inside a single
+ * message taller than the viewport). Returns `null` when already within 1px.
+ */
+export function scrollPinTop(currentOffsetY, targetOffsetY, viewportH) {
+  if (!Number.isFinite(currentOffsetY) || !Number.isFinite(targetOffsetY) || !(viewportH > 0)) return null;
+  if (Math.abs(targetOffsetY - currentOffsetY) <= 1) return null;
+  if (targetOffsetY > currentOffsetY) {
+    // Pin below viewport -> scroll_to_item aligns pin's bottom (top + 1) to viewport bottom.
+    return Math.max(0, Math.round(targetOffsetY + viewportH - 1));
+  }
+  // Pin above viewport -> scroll_to_item aligns pin's top to viewport top.
+  return Math.max(0, Math.round(targetOffsetY));
+}
+
+/**
+ * Picks the message whose bottom edge aligns best with the viewport's bottom
+ * edge right before prepending older messages. Because GPUI's `scroll_to_item`
+ * scrolls downward just enough to place the target's bottom edge at the
+ * viewport's bottom edge, anchoring to this message keeps the user's current
+ * viewport in place across variable-height prepends in a single frame.
+ */
+export function findViewportBottomSeq(messages, heights, pos, opts = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  if (!list.length) return null;
+  if (!pos?.offset || !pos?.viewport || !(pos.viewport.height > 0)) return list[0].seq;
+
+  const topOffset = Number.isFinite(opts.topOffset) ? opts.topOffset : 54;
+  const gap = Number.isFinite(opts.gap) ? opts.gap : 2;
+  const defaultHeight = Number.isFinite(opts.defaultHeight) ? opts.defaultHeight : 64;
+  const targetY = pos.offset.y + pos.viewport.height;
+
+  let y = topOffset;
+  let chosen = list[0].seq;
+  for (let i = 0; i < list.length; i++) {
+    const msg = list[i];
+    const measured = heights instanceof Map ? heights.get(msg.seq) : heights?.[msg.seq];
+    const h = Number.isFinite(measured) && measured > 0 ? measured : defaultHeight;
+    const yStart = y;
+    const yEnd = yStart + h;
+    if (yEnd >= targetY) {
+      // If more than half of a tall message extends below the viewport and we
+      // already have an earlier visible message, anchor to that earlier one so
+      // we don't scroll the text above it off the top.
+      if (i > 0 && (yEnd - targetY) > (targetY - yStart)) {
+        return chosen;
+      }
+      return msg.seq;
+    }
+    chosen = msg.seq;
+    y = yEnd + gap;
+  }
+  return chosen;
+}
+
+/**
+ * True when a scroll area is at or near the bottom (or fits without scrolling).
+ * `pos` is `{ offset: { y }, content: { height }, viewport: { height } }`.
+ */
+export function isNearBottom(pos, threshold = 80) {
+  if (!pos?.content || !pos?.viewport || !pos?.offset) return true;
+  if (pos.content.height <= pos.viewport.height + 1) return true;
+  return pos.offset.y + pos.viewport.height >= pos.content.height - threshold;
+}
+
+/**
+ * True when an upward wheel tick near the top should load the next older page.
+ * In GPUI's ScrollWheelEvent, positive `deltaY` scrolls upward toward y = 0.
+ */
+export function shouldLoadOlder(pos, deltaY, state = {}, threshold = 160) {
+  if (!state.hasMore || state.loading || state.pendingBottom) return false;
+  if (!(typeof deltaY === "number" && deltaY > 0)) return false;
+  if (!pos?.content || !pos?.viewport || !pos?.offset) return false;
+  if (pos.content.height <= pos.viewport.height + 1) return false;
+  return pos.offset.y <= threshold;
+}
