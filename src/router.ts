@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { acceptsChatDelivery, discoverLiveAgents, resolveMention } from "./discovery.ts";
 import { HcError, type HcClient } from "./hc.ts";
 import { chatHome, tryWithDispatchLock, withRoomLock } from "./paths.ts";
-import { listRooms, loadRoom, readMessages, saveRoom } from "./store.ts";
-import type { ChatMessage, LiveAgent, RoomRecord } from "./types.ts";
+import { assertRoomId, listRooms, loadRoom, readMessages, saveRoom } from "./store.ts";
+import type { BuiltinKillTarget, ChatMessage, HcTerminal, LiveAgent, RoomRecord } from "./types.ts";
 
 const MAX_PROMPT_MESSAGES = 15;
 const MAX_PROMPT_CHARS = 4000;
@@ -133,6 +134,28 @@ export function syncRoomsIndexDoc(hc: HcClient, home = chatHome()): void {
   }
 }
 
+function clearSpawnFailureNotices(room: RoomRecord): boolean {
+  if (!room.notices?.length) return false;
+  const kept = room.notices.filter(n => !String(n.text || "").startsWith("Failed to start built-in agent:"));
+  if (kept.length === room.notices.length) return false;
+  room.notices = kept;
+  return true;
+}
+
+function clearMemberFailureNotices(room: RoomRecord, alias: string, upToSeq: number): boolean {
+  if (!room.notices?.length) return false;
+  const confirmPrefix = `@${alias} did not confirm `;
+  const failPrefix = `Delivery to @${alias} failed:`;
+  const kept = room.notices.filter(n => {
+    const text = String(n.text || "");
+    if (n.seq <= upToSeq && (text.startsWith(confirmPrefix) || text.startsWith(failPrefix))) return false;
+    return true;
+  });
+  if (kept.length === room.notices.length) return false;
+  room.notices = kept;
+  return true;
+}
+
 function recordNotice(room: RoomRecord, seq: number, text: string, nowIso: string): boolean {
   const notices = room.notices ?? [];
   if (notices.some(n => n.seq === seq && n.text === text)) return false;
@@ -144,22 +167,87 @@ function recordNotice(room: RoomRecord, seq: number, text: string, nowIso: strin
 export function routeRoom(
   roomId: string,
   hc: HcClient,
-  options: { home?: string; now?: Date; agents?: LiveAgent[]; syncDoc?: boolean } = {},
+  options: { home?: string; now?: Date; terminals?: HcTerminal[]; agents?: LiveAgent[]; syncDoc?: boolean } = {},
 ): RouteOutcome[] {
+  const id = assertRoomId(roomId);
   const home = options.home ?? chatHome();
-  const res = tryWithDispatchLock(roomId, () => routeRoomLocked(roomId, hc, options, home), home);
+  const res = tryWithDispatchLock(id, () => routeRoomLocked(id, hc, options, home), home);
   return res.acquired ? res.value : [];
+}
+
+/**
+ * True iff live terminal `t` is the currently active built-in session owned by
+ * `room`: requires `herdr.chat.builtin === room.id` AND matching `session_id`
+ * (or the one-time migrated `legacy_terminal` anchor for pre-session_id rooms).
+ */
+function isOwnedBuiltinTerminal(t: HcTerminal, room: RoomRecord): boolean {
+  if (room.mode !== "builtin" || !room.builtin_agent) return false;
+  if (t.labels?.["herdr.chat.builtin"] !== room.id) return false;
+  const termSession = t.labels?.["herdr.chat.builtin_session"];
+  if (termSession) return Boolean(room.builtin_agent.session_id) && termSession === room.builtin_agent.session_id;
+  return Boolean(room.builtin_agent.legacy_terminal) && room.builtin_agent.legacy_terminal === t.address;
+}
+
+/** True iff live agent `a` is visible to `room` for explicit @mention resolution. */
+function isAgentVisibleToRoom(a: LiveAgent, room: RoomRecord): boolean {
+  if (!a.builtinRoom) return true;
+  if (a.builtinRoom !== room.id) return false;
+  if (room.mode !== "builtin" || !room.builtin_agent) return false;
+  if (a.builtinSession) return Boolean(room.builtin_agent.session_id) && a.builtinSession === room.builtin_agent.session_id;
+  return Boolean(room.builtin_agent.legacy_terminal) && room.builtin_agent.legacy_terminal === a.terminal;
+}
+
+function isTerminalNotFoundError(err: unknown): boolean {
+  if (err instanceof HcError && err.kind) {
+    // Trust structured Core error kind: e.g. kind="unavailable" with "Core socket not found" is NOT terminal-not-found.
+    return err.kind === "not_found";
+  }
+  if (err instanceof Error) {
+    return /\bno such terminal\b|\bterminal\b[^\n]*\bnot[\s_-]?found\b|\bnot[\s_-]?found\b[^\n]*\bterminal\b/i.test(err.message);
+  }
+  return false;
+}
+
+/**
+ * Queries live terminal metadata before killing a room's built-in session so an
+ * unrelated terminal that reused the old address is NEVER killed.
+ *
+ * Distinguishes "confirmed gone / not owned" (returns false, safe to proceed)
+ * from "Core temporarily unavailable / kill timed out" (re-throws HcError so
+ * callers keep the room intact and retryable).
+ */
+export function killOwnedBuiltinTerminal(hc: HcClient, target: BuiltinKillTarget | null | undefined): boolean {
+  if (!target?.terminal || !target.roomId) return false;
+  let live: HcTerminal;
+  try {
+    live = hc.getTerminal(target.terminal);
+  } catch (err) {
+    if (isTerminalNotFoundError(err)) return false;
+    throw err;
+  }
+  if (live.state !== "live") return false;
+  if (live.labels?.["herdr.chat.builtin"] !== target.roomId) return false;
+  const liveSession = live.labels?.["herdr.chat.builtin_session"];
+  const owned = target.sessionId
+    ? (liveSession
+        ? liveSession === target.sessionId
+        : (target.legacyTerminal === target.terminal))
+    : !liveSession;
+  if (!owned) return false;
+  hc.killTerminal?.(target.terminal);
+  return true;
 }
 
 function routeRoomLocked(
   roomId: string,
   hc: HcClient,
-  options: { home?: string; now?: Date; agents?: LiveAgent[]; syncDoc?: boolean },
+  options: { home?: string; now?: Date; terminals?: HcTerminal[]; agents?: LiveAgent[]; syncDoc?: boolean },
   home: string,
 ): RouteOutcome[] {
   const now = options.now ?? new Date();
   const nowIso = now.toISOString();
-  const agents = options.agents ?? discoverLiveAgents(hc.listTerminals());
+  const rawTerminals = options.terminals ?? hc.listTerminals();
+  const agents = options.agents ?? discoverLiveAgents(rawTerminals);
 
   // Phase 1 (short room lock): inspect room & messages, resolve pending @mentions without holding lock across RPC.
   interface PendingDelivery {
@@ -171,24 +259,91 @@ function routeRoomLocked(
     prompt: string;
   }
 
+  interface PendingBuiltinSpawn {
+    argv: string[];
+    cwd?: string;
+    alias: string;
+    firstSeq: number;
+    cursor: number;
+    roomCreatedAt: string;
+    sessionId: string;
+    expectedTerminal: string | null;
+  }
+
+  interface PendingFailedBoot {
+    terminal: string;
+    alias: string;
+    seq: number;
+    exitCode: number | null;
+    sessionId: string;
+    roomCreatedAt: string;
+  }
+
   const outcomes: RouteOutcome[] = [];
   const plan = withRoomLock(roomId, () => {
     const room = loadRoom(roomId, home);
-    if (room.archived) return { room, deliveries: [] as PendingDelivery[], dirty: false };
+    if (room.archived) {
+      return {
+        room,
+        deliveries: [] as PendingDelivery[],
+        dirty: false,
+        spawnBuiltin: null as PendingBuiltinSpawn | null,
+        failedBoot: null as PendingFailedBoot | null,
+        staleTerminals: [] as string[],
+      };
+    }
     const messages = readMessages(roomId, { home });
-    if (!messages.length) return { room, deliveries: [] as PendingDelivery[], dirty: false };
-    if (room.paused) {
-      return { room, deliveries: [] as PendingDelivery[], dirty: false, paused: true };
+    const liveTerms = rawTerminals.filter(t => t.state === "live");
+    let dirty = false;
+
+    // One-time migration for legacy built-in rooms created before `session_id` existed:
+    // persist a fresh UUID before routing, and anchor an already-bound live terminal
+    // that carries the room's `herdr.chat.builtin` label so it isn't killed mid-turn.
+    if (room.mode === "builtin" && room.builtin_agent && !room.builtin_agent.session_id) {
+      room.builtin_agent.session_id = randomUUID();
+      const boundAddr = room.builtin_agent.terminal;
+      if (boundAddr) {
+        const legacyLive = liveTerms.find(t =>
+          t.address === boundAddr
+          && t.labels?.["herdr.chat.builtin"] === room.id
+          && !t.labels?.["herdr.chat.builtin_session"],
+        );
+        if (legacyLive) {
+          room.builtin_agent.legacy_terminal = legacyLive.address;
+          const prevRead = room.members[boundAddr]?.last_read_seq ?? 0;
+          room.builtin_agent.last_read_seq = Math.max(room.builtin_agent.last_read_seq ?? 0, prevRead);
+        }
+      }
+      dirty = true;
     }
 
-    let dirty = false;
+    // Collect any live built-in terminal tagged for this room that is NOT the room's
+    // current owned session (e.g. switched Codex -> Claude or -> mention).
+    const staleTerminals = liveTerms
+      .filter(t => t.labels?.["herdr.chat.builtin"] === room.id && !isOwnedBuiltinTerminal(t, room))
+      .map(t => t.address);
+
+    if (!messages.length) {
+      if (dirty) saveRoom(room, home);
+      return { room, deliveries: [] as PendingDelivery[], dirty, spawnBuiltin: null as PendingBuiltinSpawn | null, failedBoot: null as PendingFailedBoot | null, staleTerminals };
+    }
+    if (room.paused) {
+      if (dirty) saveRoom(room, home);
+      return { room, deliveries: [] as PendingDelivery[], dirty, paused: true, spawnBuiltin: null as PendingBuiltinSpawn | null, failedBoot: null as PendingFailedBoot | null, staleTerminals };
+    }
+
+    let spawnBuiltin: PendingBuiltinSpawn | null = null;
+    let failedBoot: PendingFailedBoot | null = null;
+    // Scope @mention resolution to global agents + this room's current owned built-in session,
+    // so neither other rooms' sessions nor stale/superseded sessions can be @mentioned.
+    const roomAgents = agents.filter(a => isAgentVisibleToRoom(a, room));
     // Track which live terminals are explicitly mentioned in messages they haven't received yet.
     const targetTriggerSeq = new Map<string, { agent: LiveAgent; alias: string; firstSeq: number; latestSeq: number }>();
 
     for (const msg of messages) {
       if (!msg.mentions.length) continue;
       for (const handle of msg.mentions) {
-        const resolved = resolveMention(handle, room, agents);
+        const resolved = resolveMention(handle, room, roomAgents);
         if (resolved.kind === "ambiguous") {
           const desc = resolved.candidates.map(c => `${c.handle} (${c.terminal})`).join(", ");
           const text = `Ambiguous @${resolved.handle}: matches ${desc}`;
@@ -224,6 +379,99 @@ function routeRoomLocked(
       }
     }
 
+    // Built-in agent mode: plain human messages (no explicit @mentions) route
+    // automatically to this room's dedicated background agent session.
+    if (room.mode === "builtin" && room.builtin_agent?.argv?.length) {
+      const cfg = room.builtin_agent;
+      const sessionId = cfg.session_id!;
+      const alias = cfg.alias || cfg.argv[0]!.split(/[\\/]/).pop() || "agent";
+      // Match strictly by room + session ownership (never blindly by address alone,
+      // so an unrelated terminal reusing an old address is never matched).
+      const matchedTerm = liveTerms.find(t => isOwnedBuiltinTerminal(t, room)) ?? null;
+      const matchedAgent = matchedTerm
+        ? agents.find(a => a.terminal === matchedTerm.address) ?? null
+        : null;
+      const activeTerm = matchedTerm?.address ?? null;
+
+      if (activeTerm && cfg.terminal !== activeTerm) {
+        cfg.terminal = activeTerm;
+        dirty = true;
+      }
+      if (activeTerm && matchedAgent && !cfg.ready) {
+        cfg.ready = true;
+        cfg.failed_seq = null;
+        dirty = true;
+      }
+      if (activeTerm && matchedAgent && clearSpawnFailureNotices(room)) {
+        dirty = true;
+      }
+
+      const member = activeTerm ? room.members[activeTerm] : (cfg.terminal ? room.members[cfg.terminal] : undefined);
+      // Room-owned delivery cursor survives session restarts and mode toggles.
+      const cursor = Math.max(cfg.last_read_seq ?? 0, member?.last_read_seq ?? 0);
+      const unmentionedHuman = messages.filter(m => m.from_type === "human" && m.mentions.length === 0 && m.seq > cursor);
+
+      if (unmentionedHuman.length > 0) {
+        const firstSeq = unmentionedHuman[0]!.seq;
+        const latestSeq = unmentionedHuman[unmentionedHuman.length - 1]!.seq;
+        if (!activeTerm) {
+          // If the bound terminal exited BEFORE ever reporting agent readiness
+          // (e.g. shell wrapper exited 127 on a missing command), latch the
+          // boot failure for this human message seq instead of loop-spawning
+          // on every scan. A newer unmentioned human message (`latestSeq > cfg.failed_seq`)
+          // gets one fresh spawn attempt; messages directed at other @agents do not.
+          // Sessions that previously reached `ready === true` still auto-recover.
+          if (cfg.terminal && cfg.ready === false) {
+            if (!cfg.failed_seq) {
+              const exited = rawTerminals.find(t => t.address === cfg.terminal && t.state !== "live");
+              failedBoot = {
+                terminal: cfg.terminal,
+                alias,
+                seq: latestSeq,
+                exitCode: typeof exited?.exit_code === "number" ? exited.exit_code : null,
+                sessionId,
+                roomCreatedAt: room.created_at,
+              };
+            } else if (latestSeq > cfg.failed_seq) {
+              spawnBuiltin = {
+                argv: cfg.argv,
+                cwd: cfg.cwd,
+                alias,
+                firstSeq,
+                cursor,
+                roomCreatedAt: room.created_at,
+                sessionId,
+                expectedTerminal: cfg.terminal,
+              };
+            }
+          } else {
+            spawnBuiltin = {
+              argv: cfg.argv,
+              cwd: cfg.cwd,
+              alias,
+              firstSeq,
+              cursor,
+              roomCreatedAt: room.created_at,
+              sessionId,
+              expectedTerminal: cfg.terminal ?? null,
+            };
+          }
+        } else if (!matchedAgent) {
+          // Terminal is live but hasn't reported agent status yet (still booting).
+          outcomes.push({
+            room: roomId,
+            terminal: activeTerm,
+            alias,
+            state: "queued",
+            seq: room.last_seq,
+            reason: "Built-in agent is starting",
+          });
+        } else if (!targetTriggerSeq.has(matchedAgent.terminal)) {
+          targetTriggerSeq.set(matchedAgent.terminal, { agent: matchedAgent, alias, firstSeq, latestSeq });
+        }
+      }
+    }
+
     const deliveries: PendingDelivery[] = [];
     for (const { agent, alias, firstSeq } of targetTriggerSeq.values()) {
       const existing = room.members[agent.terminal];
@@ -238,6 +486,13 @@ function routeRoomLocked(
           last_error: null,
         };
         dirty = true;
+      }
+
+      // If the latest delivery to this member already failed or returned started=false
+      // at `room.last_seq`, hold off automatic resubmission until a manual retry (`room resume`)
+      // or a newer message arrives — prevents infinite retry storms when an agent is missing auth.
+      if (existing?.failed_seq && room.last_seq <= existing.failed_seq) {
+        continue;
       }
 
       if (!acceptsChatDelivery(agent.status)) {
@@ -268,27 +523,211 @@ function routeRoomLocked(
     }
 
     if (dirty) saveRoom(room, home);
-    return { room, deliveries, dirty };
+    return { room, deliveries, dirty, spawnBuiltin, failedBoot, staleTerminals };
   }, home);
+
+  // Clean up any live built-in terminals whose session_id no longer matches this room's config.
+  for (const stale of plan.staleTerminals) {
+    try {
+      hc.killTerminal?.(stale);
+    } catch {
+      // Best-effort cleanup of superseded background session.
+    }
+  }
 
   if ("paused" in plan && plan.paused) {
     outcomes.push({ room: roomId, alias: "*", state: "paused", reason: plan.room.pause_reason ?? "Paused" });
   }
 
   let updated = plan.dirty;
+
+  // Phase 1.25 (no room lock held): record boot failure and fetch exit_code via terminal.get
+  // because Core's default terminal.list returns live terminals only.
+  if (plan.failedBoot) {
+    const spec = plan.failedBoot;
+    let exitCode = spec.exitCode;
+    if (exitCode === null) {
+      try {
+        const info = hc.getTerminal(spec.terminal);
+        if (info.state !== "live" && typeof info.exit_code === "number") {
+          exitCode = info.exit_code;
+        }
+      } catch {
+        // Best-effort exit code lookup.
+      }
+    }
+    const codeSuffix = typeof exitCode === "number" ? ` (exit ${exitCode})` : "";
+    const reason = `exited before ready${codeSuffix}`;
+    let recorded = false;
+    withRoomLock(roomId, () => {
+      let fresh: RoomRecord;
+      try {
+        fresh = loadRoom(roomId, home);
+      } catch {
+        return;
+      }
+      const curCfg = fresh.builtin_agent;
+      const stillValid = !fresh.archived
+        && fresh.created_at === spec.roomCreatedAt
+        && fresh.mode === "builtin"
+        && Boolean(curCfg)
+        && (curCfg?.session_id ?? "") === spec.sessionId
+        && curCfg?.terminal === spec.terminal
+        && curCfg?.ready === false
+        && !curCfg?.failed_seq;
+      if (!stillValid) return;
+      curCfg!.failed_seq = spec.seq;
+      const m = fresh.members[spec.terminal];
+      if (m) {
+        m.last_error = reason;
+        m.failed_seq = spec.seq;
+      }
+      recordNotice(fresh, spec.seq, `Failed to start built-in agent: ${reason}`, nowIso);
+      fresh.updated_at = nowIso;
+      saveRoom(fresh, home);
+      recorded = true;
+    }, home);
+    if (recorded) {
+      updated = true;
+      outcomes.push({ room: roomId, terminal: spec.terminal, alias: spec.alias, state: "failed", seq: spec.seq, reason });
+    }
+  }
+
+  // Phase 1.5 (no room lock held): lazy-start room's built-in background agent if needed.
+  if (plan.spawnBuiltin) {
+    const spec = plan.spawnBuiltin;
+    if (!hc.startTerminal) {
+      outcomes.push({ room: roomId, alias: spec.alias, state: "failed", seq: plan.room.last_seq, reason: "hc.startTerminal is unavailable" });
+    } else {
+      try {
+        const started = hc.startTerminal({
+          argv: spec.argv,
+          cwd: spec.cwd,
+          labels: {
+            "herdr.chat.builtin": roomId,
+            ...(spec.sessionId ? { "herdr.chat.builtin_session": spec.sessionId } : {}),
+          },
+          keep: true,
+        });
+        const terminal = started.address;
+        let freshRoom = plan.room;
+        let accepted = false;
+        withRoomLock(roomId, () => {
+          try {
+            freshRoom = loadRoom(roomId, home);
+          } catch {
+            // Room was deleted while startTerminal was running.
+            return;
+          }
+          const curCfg = freshRoom.builtin_agent;
+          // Accept only if the room still matches this exact session_id AND the
+          // terminal binding is still the same empty/dead value we observed.
+          const stillValid = !freshRoom.archived
+            && freshRoom.created_at === spec.roomCreatedAt
+            && freshRoom.mode === "builtin"
+            && Boolean(curCfg)
+            && (curCfg?.session_id ?? "") === spec.sessionId
+            && (curCfg?.terminal ?? null) === spec.expectedTerminal;
+          if (!stillValid) return;
+
+          curCfg!.terminal = terminal;
+          curCfg!.ready = false;
+          curCfg!.failed_seq = null;
+          delete curCfg!.legacy_terminal;
+          clearSpawnFailureNotices(freshRoom);
+          freshRoom.members[terminal] = {
+            terminal,
+            alias: spec.alias,
+            pinned: true,
+            last_read_seq: Math.max(curCfg!.last_read_seq ?? 0, spec.cursor),
+            pending_reply: null,
+            last_error: null,
+            failed_seq: null,
+          };
+          freshRoom.updated_at = nowIso;
+          saveRoom(freshRoom, home);
+          accepted = true;
+        }, home);
+
+        if (!accepted) {
+          // Config changed, switched to mention, or room deleted mid-spawn: clean up orphan terminal.
+          try {
+            hc.killTerminal?.(terminal);
+          } catch {
+            // Best-effort orphan cleanup.
+          }
+        } else {
+          updated = true;
+          // If the spawned agent is already ready (e.g. fast boot or mock), deliver right away;
+          // otherwise queue until hc events report it idle.
+          let spawnedAgent: LiveAgent | null = null;
+          try {
+            spawnedAgent = discoverLiveAgents([hc.getTerminal(terminal)])[0] ?? null;
+          } catch {
+            spawnedAgent = null;
+          }
+          if (spawnedAgent && acceptsChatDelivery(spawnedAgent.status)) {
+            const allMessages = readMessages(roomId, { home });
+            const self = terminal.toLowerCase();
+            const curCursor = freshRoom.builtin_agent?.last_read_seq ?? spec.cursor;
+            const unread = allMessages.filter(m => m.seq > curCursor && m.from_terminal?.toLowerCase() !== self);
+            if (unread.length > 0) {
+              plan.deliveries.push({
+                terminal,
+                alias: spec.alias,
+                agent: spawnedAgent,
+                fromSeq: curCursor,
+                toSeq: freshRoom.last_seq,
+                prompt: buildChatPrompt(freshRoom, unread, spec.alias),
+              });
+            }
+          } else {
+            outcomes.push({
+              room: roomId,
+              terminal,
+              alias: spec.alias,
+              state: "queued",
+              seq: freshRoom.last_seq,
+              reason: "Starting built-in agent",
+            });
+          }
+        }
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        outcomes.push({ room: roomId, alias: spec.alias, state: "failed", seq: plan.room.last_seq, reason });
+        withRoomLock(roomId, () => {
+          const fresh = loadRoom(roomId, home);
+          recordNotice(fresh, fresh.last_seq, `Failed to start built-in agent: ${reason}`, nowIso);
+          saveRoom(fresh, home);
+        }, home);
+        updated = true;
+      }
+    }
+  }
   // Phase 2 (no room lock held during hc terminal.send): deliver one by one, then commit cursor under short lock.
   for (const item of plan.deliveries) {
     try {
       const receipt = hc.sendTerminal(item.terminal, item.prompt);
       if (receipt?.started === false) {
-        outcomes.push({ room: roomId, terminal: item.terminal, alias: item.alias, state: "failed", seq: item.toSeq, reason: "Core did not confirm prompt start" });
+        const reason = "Core did not confirm prompt start";
+        outcomes.push({ room: roomId, terminal: item.terminal, alias: item.alias, state: "failed", seq: item.toSeq, reason });
         withRoomLock(roomId, () => {
           const fresh = loadRoom(roomId, home);
           const m = fresh.members[item.terminal];
           if (m) {
-            m.last_error = "Core did not confirm prompt start";
-            saveRoom(fresh, home);
+            m.last_error = reason;
+            m.failed_seq = item.toSeq;
           }
+          if (fresh.builtin_agent?.terminal === item.terminal) {
+            clearSpawnFailureNotices(fresh);
+          }
+          recordNotice(
+            fresh,
+            item.toSeq,
+            `@${item.alias} did not confirm #${item.toSeq} (${reason}) — inspect terminal or click Retry`,
+            nowIso,
+          );
+          saveRoom(fresh, home);
         }, home);
         updated = true;
         continue;
@@ -302,12 +741,20 @@ function routeRoomLocked(
           last_read_seq: item.fromSeq,
         };
         m.last_read_seq = Math.max(m.last_read_seq, item.toSeq);
+        if (fresh.builtin_agent?.terminal === item.terminal) {
+          fresh.builtin_agent.last_read_seq = Math.max(fresh.builtin_agent.last_read_seq ?? 0, item.toSeq);
+          fresh.builtin_agent.ready = true;
+          fresh.builtin_agent.failed_seq = null;
+          clearSpawnFailureNotices(fresh);
+        }
+        clearMemberFailureNotices(fresh, item.alias, item.toSeq);
         m.pending_reply = {
           seq: item.toSeq,
           sent_at: nowIso,
           ...(item.agent.turn !== null ? { turn: item.agent.turn } : {}),
         };
         m.last_error = null;
+        m.failed_seq = null;
         fresh.members[item.terminal] = m;
         fresh.updated_at = nowIso;
         saveRoom(fresh, home);
@@ -323,8 +770,10 @@ function routeRoomLocked(
           const m = fresh.members[item.terminal];
           if (m) {
             m.last_error = reason;
-            saveRoom(fresh, home);
+            m.failed_seq = item.toSeq;
           }
+          recordNotice(fresh, item.toSeq, `Delivery to @${item.alias} failed: ${reason}`, nowIso);
+          saveRoom(fresh, home);
         }, home);
         updated = true;
       }
@@ -354,10 +803,11 @@ export function routeAllRooms(
   const home = options.home ?? chatHome();
   const rooms = listRooms({ includeArchived: false, home });
   if (!rooms.length) return [];
-  const agents = discoverLiveAgents(hc.listTerminals());
+  const terminals = hc.listTerminals();
+  const agents = discoverLiveAgents(terminals);
   const all: RouteOutcome[] = [];
   for (const room of rooms) {
-    all.push(...routeRoom(room.id, hc, { ...options, agents }));
+    all.push(...routeRoom(room.id, hc, { ...options, terminals, agents }));
   }
   return all;
 }

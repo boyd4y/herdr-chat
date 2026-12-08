@@ -10,10 +10,19 @@ export class HcError extends Error {
   }
 }
 
+export interface StartTerminalOptions {
+  argv: string[];
+  cwd?: string;
+  labels?: Record<string, string>;
+  keep?: boolean;
+}
+
 export interface HcClient {
   listTerminals(labels?: Record<string, string>): HcTerminal[];
   getTerminal(terminal: string): HcTerminal;
   sendTerminal(terminal: string, text: string, caller?: string): { started?: boolean | null };
+  startTerminal?(options: StartTerminalOptions): { address: string };
+  killTerminal?(terminal: string): void;
   getDoc<T = unknown>(name: string): { value: T | null; version: number };
   setDoc(name: string, version: number, value: unknown): void;
   subscribeEvents?(onEvent: () => void, onClosed: () => void): () => void;
@@ -42,6 +51,23 @@ function rpcCall<T>(method: string, params: Record<string, unknown>, timeoutMs =
   return parsed.result as T;
 }
 
+/**
+ * Wraps an agent argv in the user's login+interactive shell on POSIX so shell
+ * functions, exported environment variables (nvm, Homebrew, API keys), and
+ * `.zshrc`/`.bashrc` setup all load natively inside the PTY — without scraping
+ * `$PATH` (which breaks on startup banners and misses functions/env) and while
+ * preserving exact argv boundaries (empty tokens, spaces, quotes) via `"$@"`.
+ */
+export function buildAgentLaunchArgv(
+  argv: string[],
+  options: { platform?: NodeJS.Platform; shell?: string } = {},
+): string[] {
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") return argv.slice();
+  const shell = (options.shell ?? process.env.SHELL ?? "/bin/zsh").trim() || "/bin/zsh";
+  return [shell, "-ilc", '"$@"', "herdr-chat-agent", ...argv];
+}
+
 export function realHcClient(): HcClient {
   return {
     listTerminals(labels) {
@@ -58,6 +84,29 @@ export function realHcClient(): HcClient {
         text,
         ...(caller ? { caller } : {}),
       }, 30_000);
+    },
+    startTerminal(options) {
+      if (!options.argv?.length) throw new HcError("startTerminal requires a non-empty argv");
+      const res = rpcCall<{ address?: string; terminal?: string }>("terminal.run", {
+        argv: buildAgentLaunchArgv(options.argv),
+        ...(options.cwd ? { cwd: options.cwd } : {}),
+        ...(options.labels && Object.keys(options.labels).length ? { labels: options.labels } : {}),
+        keep: options.keep !== false,
+        no_parent: true,
+        no_notify: true,
+      }, 15_000);
+      const address = res?.address ?? res?.terminal;
+      if (!address) throw new HcError("terminal.run did not return a terminal address");
+      return { address };
+    },
+    killTerminal(terminal) {
+      if (!terminal) return;
+      try {
+        rpcCall("terminal.kill", { terminal }, 10_000);
+      } catch (err) {
+        if (err instanceof HcError && err.kind === "not_found") return;
+        throw err;
+      }
     },
     getDoc<T = unknown>(name: string) {
       return rpcCall<{ value: T | null; version: number }>("doc.get", { name });

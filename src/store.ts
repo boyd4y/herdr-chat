@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { atomicWrite, chatHome, roomDir, roomMessagesPath, roomMetaPath, roomsDir, withRoomLock } from "./paths.ts";
-import type { ChatMessage, RoomMemberState, RoomRecord, SenderType } from "./types.ts";
+import type { BuiltinAgentConfig, BuiltinKillTarget, ChatMessage, RoomMemberState, RoomMode, RoomRecord, SenderType } from "./types.ts";
 
 export const ROOM_ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 export const ALIAS_RE = /^[a-z0-9][a-z0-9._/-]{0,47}$/i;
@@ -94,9 +94,77 @@ export function saveRoom(room: RoomRecord, home = chatHome()): void {
   atomicWrite(roomMetaPath(room.id, home), `${JSON.stringify(room, null, 2)}\n`);
 }
 
+/** Splits a command string into argv tokens (respects single/double quotes and explicit empty tokens like ""). */
+export function parseCommandArgv(command: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let hasToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (quote) {
+      if (ch === quote) { quote = null; continue; }
+      if (ch === "\\" && quote === '"' && i + 1 < command.length) { cur += command[++i]!; continue; }
+      cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; hasToken = true; continue; }
+    if (/\s/.test(ch)) {
+      if (hasToken) { out.push(cur); cur = ""; hasToken = false; }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < command.length) { cur += command[++i]!; hasToken = true; continue; }
+    cur += ch;
+    hasToken = true;
+  }
+  if (quote) throw new ChatError("Unclosed quote in agent command");
+  if (hasToken) out.push(cur);
+  return out;
+}
+
+function normalizeMode(mode?: string): RoomMode {
+  if (!mode || mode === "mention") return "mention";
+  if (mode === "builtin") return "builtin";
+  throw new ChatError(`Invalid room mode "${mode}". Use "mention" or "builtin".`);
+}
+
+function normalizeBuiltinAgent(
+  input: BuiltinAgentConfig | null | undefined,
+  defaults: { terminal?: string | null; lastReadSeq?: number; sessionId?: string; legacyTerminal?: string | null; preserveMissingSession?: boolean } = {},
+): BuiltinAgentConfig {
+  const argv = (input?.argv ?? []).map(a => String(a));
+  if (!argv.length || !argv[0]!.trim()) throw new ChatError("Built-in agent mode requires a non-empty agent command");
+  const cwd = input?.cwd?.trim() || undefined;
+  const cmdName = argv[0]!.trim().split(/[\\/]/).pop() || argv[0]!.trim();
+  const alias = (input?.alias?.trim() || cmdName).replace(/^@+/, "");
+  const legacyTerminal = input?.legacy_terminal !== undefined ? input.legacy_terminal : (defaults.legacyTerminal ?? null);
+  const sessionId = input?.session_id ?? defaults.sessionId ?? (defaults.preserveMissingSession ? undefined : randomUUID());
+  return {
+    argv,
+    ...(cwd ? { cwd } : {}),
+    alias,
+    terminal: input?.terminal !== undefined ? input.terminal : (defaults.terminal ?? null),
+    last_read_seq: input?.last_read_seq !== undefined ? input.last_read_seq : (defaults.lastReadSeq ?? 0),
+    ...(sessionId ? { session_id: sessionId } : {}),
+    ...(legacyTerminal ? { legacy_terminal: legacyTerminal } : {}),
+  };
+}
+
+function sameArgv(a?: string[], b?: string[]): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((v, i) => v === b[i]);
+}
+
 export function createRoom(
   roomId: string,
-  options: { title?: string; maxHops?: number; now?: Date; home?: string } = {},
+  options: {
+    title?: string;
+    maxHops?: number;
+    mode?: RoomMode;
+    builtinAgent?: BuiltinAgentConfig | null;
+    now?: Date;
+    home?: string;
+  } = {},
 ): RoomRecord {
   const home = options.home ?? chatHome();
   const id = assertRoomId(roomId);
@@ -108,6 +176,10 @@ export function createRoom(
     if (!Number.isSafeInteger(maxHops) || maxHops < 1 || maxHops > 50) {
       throw new ChatError("maxHops must be an integer between 1 and 50");
     }
+    const mode = normalizeMode(options.mode);
+    const builtin_agent = mode === "builtin"
+      ? normalizeBuiltinAgent(options.builtinAgent, { terminal: null, lastReadSeq: 0, sessionId: randomUUID() })
+      : null;
     const room: RoomRecord = {
       id,
       title: options.title?.trim() || id,
@@ -116,6 +188,8 @@ export function createRoom(
       last_message_at: null,
       archived: false,
       last_seq: 0,
+      mode,
+      builtin_agent,
       max_hops: maxHops,
       hop_count: 0,
       paused: false,
@@ -155,12 +229,124 @@ export function renameRoom(roomId: string, title: string, home = chatHome(), now
   }, home);
 }
 
-export function deleteRoom(roomId: string, home = chatHome()): { id: string; deleted: true } {
+export function updateRoomConfig(
+  roomId: string,
+  patch: {
+    title?: string;
+    mode?: RoomMode;
+    builtinAgent?: { argv?: string[]; cwd?: string; alias?: string } | null;
+    restartAgent?: boolean;
+  },
+  home = chatHome(),
+  now = new Date(),
+): { room: RoomRecord; killTerminal: string | null; killTarget: BuiltinKillTarget | null } {
   const id = assertRoomId(roomId);
   return withRoomLock(id, () => {
-    loadRoom(id, home);
+    const room = loadRoom(id, home);
+    const prevMode: RoomMode = room.mode === "builtin" ? "builtin" : "mention";
+    const prevAgent = room.builtin_agent ?? null;
+    const prevTerminal = prevAgent?.terminal ?? null;
+    const makeKillTarget = (): BuiltinKillTarget | null =>
+      prevTerminal
+        ? {
+            terminal: prevTerminal,
+            roomId: id,
+            sessionId: prevAgent?.session_id ?? null,
+            legacyTerminal: prevAgent?.legacy_terminal ?? null,
+          }
+        : null;
+
+    if (patch.title !== undefined) {
+      const nextTitle = String(patch.title).replace(/\s+/g, " ").trim();
+      if (!nextTitle) throw new ChatError("Room title cannot be empty");
+      if (nextTitle.length > 80) throw new ChatError("Room title is too long (max 80 characters)");
+      room.title = nextTitle;
+    }
+
+    const nextMode = patch.mode !== undefined ? normalizeMode(patch.mode) : prevMode;
+    let killTarget: BuiltinKillTarget | null = null;
+
+    if (nextMode === "mention") {
+      room.mode = "mention";
+      room.builtin_agent = null;
+      killTarget = makeKillTarget();
+    } else {
+      const enablingBuiltin = prevMode !== "builtin" || !prevAgent;
+      const prevMemberRead = prevTerminal ? (room.members[prevTerminal]?.last_read_seq ?? 0) : 0;
+      // First time enabling built-in on an existing room starts at `room.last_seq`
+      // so old pre-builtin messages are never replayed. Restarting/changing agent
+      // preserves the room-owned cursor so delivered tasks aren't replayed while
+      // genuinely unread follow-ups still get delivered.
+      const inheritedReadSeq = enablingBuiltin
+        ? room.last_seq
+        : Math.max(prevAgent?.last_read_seq ?? 0, prevMemberRead);
+
+      const nextArgv = patch.builtinAgent?.argv ?? prevAgent?.argv ?? [];
+      const mergedInput: BuiltinAgentConfig = {
+        argv: nextArgv,
+        cwd: patch.builtinAgent?.cwd !== undefined ? patch.builtinAgent.cwd : prevAgent?.cwd,
+        alias: patch.builtinAgent?.alias !== undefined
+          ? patch.builtinAgent.alias
+          : (sameArgv(prevAgent?.argv, nextArgv) ? prevAgent?.alias : undefined),
+      };
+      const changedSpawn = enablingBuiltin
+        || !sameArgv(prevAgent.argv, nextArgv)
+        || (prevAgent.cwd ?? "") !== (mergedInput.cwd?.trim() || "")
+        || Boolean(patch.restartAgent);
+      // If editing only metadata (e.g. title) on a pre-session_id legacy room
+      // before daemon's first scan, leave `session_id` unset so the router's
+      // one-time migration still runs and anchors the live legacy terminal.
+      const preserveMissingSession = !changedSpawn && !enablingBuiltin && !prevAgent?.session_id;
+      const nextAgent = normalizeBuiltinAgent(mergedInput, {
+        terminal: prevTerminal,
+        lastReadSeq: inheritedReadSeq,
+        sessionId: enablingBuiltin ? randomUUID() : (changedSpawn ? randomUUID() : prevAgent?.session_id),
+        legacyTerminal: enablingBuiltin || changedSpawn ? null : (prevAgent?.legacy_terminal ?? null),
+        preserveMissingSession,
+      });
+      if (changedSpawn) {
+        killTarget = makeKillTarget();
+        nextAgent.terminal = null;
+        nextAgent.ready = false;
+        nextAgent.failed_seq = null;
+        delete nextAgent.legacy_terminal;
+      } else if (prevAgent) {
+        if (prevAgent.ready !== undefined) nextAgent.ready = prevAgent.ready;
+        if (prevAgent.failed_seq !== undefined) nextAgent.failed_seq = prevAgent.failed_seq;
+      }
+      room.mode = "builtin";
+      room.builtin_agent = nextAgent;
+    }
+
+    room.updated_at = now.toISOString();
+    saveRoom(room, home);
+    return { room, killTerminal: killTarget?.terminal ?? null, killTarget };
+  }, home);
+}
+
+export function deleteRoom(
+  roomId: string,
+  home = chatHome(),
+): { id: string; deleted: true; builtinTerminal?: string; builtinTarget?: BuiltinKillTarget } {
+  const id = assertRoomId(roomId);
+  return withRoomLock(id, () => {
+    const room = loadRoom(id, home);
+    const builtinTerminal = room.builtin_agent?.terminal ?? undefined;
+    const builtinTarget: BuiltinKillTarget | undefined = builtinTerminal
+      ? {
+          terminal: builtinTerminal,
+          roomId: id,
+          sessionId: room.builtin_agent?.session_id ?? null,
+          legacyTerminal: room.builtin_agent?.legacy_terminal ?? null,
+        }
+      : undefined;
     rmSync(roomDir(id, home), { recursive: true, force: true });
-    return { id, deleted: true };
+    return {
+      id,
+      deleted: true,
+      ...(builtinTerminal ? { builtinTerminal } : {}),
+      ...(builtinTarget ? { builtinTarget } : {}),
+    };
   }, home);
 }
 
@@ -171,6 +357,17 @@ export function resumeRoom(roomId: string, home = chatHome(), now = new Date()):
     room.paused = false;
     room.pause_reason = null;
     room.hop_count = 0;
+    // Clear unconfirmed/failed delivery & boot latches so manual retry delivers pending messages.
+    for (const m of Object.values(room.members ?? {})) {
+      m.failed_seq = null;
+      m.last_error = null;
+    }
+    if (room.builtin_agent) {
+      room.builtin_agent.failed_seq = null;
+      if (room.builtin_agent.ready === false) {
+        room.builtin_agent.terminal = null;
+      }
+    }
     room.updated_at = now.toISOString();
     saveRoom(room, home);
     return room;
@@ -287,8 +484,13 @@ export function appendMessage(
           // arrived while it was busy: only advance when nothing is in between,
           // or a queued @mention (e.g. a follow-up) would be skipped for good.
           if (member.last_read_seq >= seq - 1) member.last_read_seq = seq;
+          if (room.builtin_agent?.terminal === input.fromTerminal) {
+            const cur = room.builtin_agent.last_read_seq ?? 0;
+            if (cur >= seq - 1) room.builtin_agent.last_read_seq = seq;
+          }
           member.pending_reply = null;
           member.last_error = null;
+          member.failed_seq = null;
         } else {
           room.members[input.fromTerminal] = {
             terminal: input.fromTerminal,
@@ -362,6 +564,10 @@ export function clearRoom(
     room.last_seq = 0;
     room.history_gen = (room.history_gen ?? 0) + 1;
     room.last_message_at = null;
+    if (room.builtin_agent) {
+      room.builtin_agent.last_read_seq = 0;
+      room.builtin_agent.failed_seq = null;
+    }
     room.human_read_seq = 0;
     room.hop_count = 0;
     room.paused = false;

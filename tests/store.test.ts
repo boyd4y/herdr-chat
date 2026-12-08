@@ -5,7 +5,7 @@ import { join } from "node:path";
 import {
   renameRoom,
   appendMessage, clearRoom, createRoom, deleteRoom, joinRoomMember, leaveRoomMember, listRooms, loadRoom,
-  markHumanRead, parseMentions, readMessages, resumeRoom, setRoomArchived,
+  markHumanRead, parseCommandArgv, parseMentions, readMessages, resumeRoom, saveRoom, setRoomArchived, updateRoomConfig,
 } from "../src/store.ts";
 
 function withTempHome(run: (home: string) => void) {
@@ -129,4 +129,87 @@ test("legacy rooms take last activity from their newest message, and renames nev
   // An empty room has none; the UI then uses created_at.
   createRoom("empty", { home });
   expect(loadRoom("empty", home).last_message_at).toBeNull();
+}));
+
+test("builtin room config, parseCommandArgv, updateRoomConfig, and deleteRoom lifecycle", () => withTempHome(home => {
+  expect(parseCommandArgv(`claude --model "sonnet 4"`)).toEqual(["claude", "--model", "sonnet 4"]);
+  expect(parseCommandArgv(`custom --prefix "" --name " value "`)).toEqual(["custom", "--prefix", "", "--name", " value "]);
+  expect(() => parseCommandArgv(`claude "unclosed`)).toThrow("Unclosed quote");
+
+  const exactArgvRoom = createRoom("exact-argv", {
+    mode: "builtin",
+    builtinAgent: { argv: parseCommandArgv(`cli --prefix "" --name " value "`) },
+    home,
+  });
+  expect(exactArgvRoom.builtin_agent?.argv).toEqual(["cli", "--prefix", "", "--name", " value "]);
+
+  const room = createRoom("solo", {
+    title: "Solo Dev",
+    mode: "builtin",
+    builtinAgent: { argv: ["codex", "--full-auto"], cwd: "/tmp/proj" },
+    home,
+  });
+  expect(room.mode).toBe("builtin");
+  const initialSessionId = room.builtin_agent?.session_id;
+  expect(typeof initialSessionId).toBe("string");
+  expect(initialSessionId!.length).toBeGreaterThan(0);
+  expect(room.builtin_agent).toEqual({
+    argv: ["codex", "--full-auto"],
+    cwd: "/tmp/proj",
+    alias: "codex",
+    terminal: null,
+    last_read_seq: 0,
+    session_id: initialSessionId,
+  });
+
+  // Simulate an active spawned terminal.
+  room.builtin_agent!.terminal = "t-solo";
+  saveRoom(room, home);
+
+  // Title-only edit keeps the running terminal and session_id alive.
+  const titleOnly = updateRoomConfig("solo", { title: "Solo Renamed" }, home);
+  expect(titleOnly.killTerminal).toBeNull();
+  expect(titleOnly.room.builtin_agent?.terminal).toBe("t-solo");
+  expect(titleOnly.room.builtin_agent?.session_id).toBe(initialSessionId);
+
+  // Changing cwd alone preserves argv, rotates session_id, and requests killing old terminal.
+  const cwdChange = updateRoomConfig("solo", { builtinAgent: { cwd: "/tmp/proj2" } }, home);
+  expect(cwdChange.killTerminal).toBe("t-solo");
+  expect(cwdChange.room.builtin_agent?.session_id).not.toBe(initialSessionId);
+  expect(cwdChange.room.builtin_agent).toEqual({
+    argv: ["codex", "--full-auto"],
+    cwd: "/tmp/proj2",
+    alias: "codex",
+    terminal: null,
+    last_read_seq: 0,
+    session_id: cwdChange.room.builtin_agent!.session_id,
+    ready: false,
+    failed_seq: null,
+  });
+
+  // Switching builtin -> mention -> builtin generates a fresh non-reusable session_id.
+  cwdChange.room.builtin_agent!.terminal = "t-solo-2";
+  saveRoom(cwdChange.room, home);
+  const toMention = updateRoomConfig("solo", { mode: "mention" }, home);
+  expect(toMention.killTerminal).toBe("t-solo-2");
+  expect(toMention.room.mode).toBe("mention");
+  expect(toMention.room.builtin_agent).toBeNull();
+
+  // Delete returns builtinTerminal when present.
+  const backToBuiltin = updateRoomConfig("solo", { mode: "builtin", builtinAgent: { argv: ["claude"] } }, home);
+  expect(backToBuiltin.room.builtin_agent?.session_id).not.toBe(initialSessionId);
+  expect(backToBuiltin.room.builtin_agent?.session_id).not.toBe(cwdChange.room.builtin_agent?.session_id);
+  backToBuiltin.room.builtin_agent!.terminal = "t-solo-3";
+  saveRoom(backToBuiltin.room, home);
+  expect(deleteRoom("solo", home)).toEqual({
+    id: "solo",
+    deleted: true,
+    builtinTerminal: "t-solo-3",
+    builtinTarget: {
+      terminal: "t-solo-3",
+      roomId: "solo",
+      sessionId: backToBuiltin.room.builtin_agent!.session_id,
+      legacyTerminal: null,
+    },
+  });
 }));

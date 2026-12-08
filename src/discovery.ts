@@ -99,6 +99,8 @@ export function discoverLiveAgents(terminals: HcTerminal[]): LiveAgent[] {
       cwd: t.foreground?.cwd || t.cwd,
       turn: typeof t.turn === "number" ? t.turn : null,
       statusMs: typeof t.status_ms === "number" ? t.status_ms : null,
+      builtinRoom: t.labels?.["herdr.chat.builtin"] ?? null,
+      builtinSession: t.labels?.["herdr.chat.builtin_session"] ?? null,
     };
   });
 }

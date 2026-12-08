@@ -123,6 +123,15 @@ export function tryWithFileLock<T>(lockFile: string, action: () => T): { acquire
   return { acquired: false };
 }
 
+export function withDispatchLock<T>(
+  roomId: string,
+  action: () => T,
+  home = chatHome(),
+  timeoutMs = 15_000,
+): T {
+  return withFileLock(join(locksDir(home), `dispatch-${roomId}.lock`), action, timeoutMs);
+}
+
 export function tryWithDispatchLock<T>(
   roomId: string,
   action: () => T,

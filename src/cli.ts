@@ -4,18 +4,19 @@ import { extractClipboardAttachments } from "./clipboard.ts";
 import { daemonStatus, serveDaemon, startDaemon, stopDaemon, wakeDaemon } from "./daemon.ts";
 import { discoverLiveAgents, resolveMention } from "./discovery.ts";
 import { realHcClient } from "./hc.ts";
-import { chatHome, daemonLogPath } from "./paths.ts";
-import { deleteRoomDoc, routeRoom, syncRoomDoc, syncRoomsIndexDoc } from "./router.ts";
+import { chatHome, daemonLogPath, withDispatchLock } from "./paths.ts";
+import { deleteRoomDoc, killOwnedBuiltinTerminal, routeRoom, syncRoomDoc, syncRoomsIndexDoc } from "./router.ts";
 import {
-  appendMessage, ChatError, clearRoom, createRoom, deleteRoom, joinRoomMember, leaveRoomMember, listRooms,
-  loadRoom, markHumanRead, readMessages, renameRoom, resumeRoom, setRoomArchived,
+  appendMessage, assertRoomId, ChatError, clearRoom, createRoom, deleteRoom, joinRoomMember, leaveRoomMember, listRooms,
+  loadRoom, markHumanRead, parseCommandArgv, readMessages, renameRoom, resumeRoom, setRoomArchived, updateRoomConfig,
 } from "./store.ts";
+import type { RoomMode } from "./types.ts";
 import { runChatTui } from "./tui.ts";
 
 const USAGE = `herdr-chat · Zero-registration group chat for live Herdr Core agents
 
 Usage:
-  herdr-chat room <create|ls|show|rename|join|leave|archive|unarchive|resume|clear|delete> [...]
+  herdr-chat room <create|config|ls|show|rename|join|leave|archive|unarchive|resume|clear|delete> [...]
   herdr-chat post <room> <message> [--from NAME] [--json]
   herdr-chat read <room> [--since SEQ] [--until SEQ] [--limit N] [--mark-read] [--json]
   herdr-chat clear <room> [--json]
@@ -72,6 +73,8 @@ async function cmdRoom(args: string[]): Promise<number> {
       "Usage:\n" +
       "  herdr-chat room create <id> [--title TITLE] [--max-hops N] [--json]\n" +
       "  herdr-chat room ls [--all] [--json]\n" +
+      "  herdr-chat room create <id> [--title TEXT] [--mode mention|builtin] [--agent CMD] [--cwd DIR] [--json]\n" +
+      "  herdr-chat room config <id> [--title TEXT] [--mode mention|builtin] [--agent CMD] [--cwd DIR] [--restart-agent] [--json]\n" +
       "  herdr-chat room show <id> [--json]\n" +
       "  herdr-chat room join <id> <terminal|handle> [--as ALIAS] [--json]\n" +
       "  herdr-chat room leave <id> <terminal|alias> [--json]\n" +
@@ -86,17 +89,58 @@ async function cmdRoom(args: string[]): Promise<number> {
   const home = chatHome();
   switch (sub) {
     case "create": {
-      const p = parseArgs(rest, ["title", "max-hops"]);
+      const p = parseArgs(rest, ["title", "max-hops", "mode", "agent", "cwd", "alias"]);
       const id = p.pos[0];
-      if (!id) throw new ChatError("Usage: herdr-chat room create <id> [--title TITLE]");
+      if (!id) throw new ChatError("Usage: herdr-chat room create <id> [--title TITLE] [--mode mention|builtin] [--agent CMD] [--cwd DIR]");
       const maxHopsRaw = p.values.get("max-hops");
+      const mode = p.values.get("mode") as RoomMode | undefined;
+      const agentCmd = p.values.get("agent");
+      const builtinAgent = mode === "builtin" || agentCmd
+        ? {
+            argv: agentCmd ? parseCommandArgv(agentCmd) : [],
+            cwd: p.values.get("cwd"),
+            alias: p.values.get("alias"),
+          }
+        : null;
       const room = createRoom(id, {
         title: p.values.get("title"),
         maxHops: maxHopsRaw !== undefined ? Number(maxHopsRaw) : undefined,
+        mode: mode ?? (agentCmd ? "builtin" : "mention"),
+        builtinAgent,
         home,
       });
       syncRoomsIndexDoc(realHcClient(), home);
-      return printOut(p, room, `Created room #${room.id}`);
+      return printOut(p, room, `Created room #${room.id}${room.mode === "builtin" ? ` (built-in: ${room.builtin_agent?.argv.join(" ")})` : ""}`);
+    }
+    case "config": {
+      const p = parseArgs(rest, ["title", "mode", "agent", "cwd", "alias"]);
+      const id = p.pos[0];
+      if (!id) throw new ChatError("Usage: herdr-chat room config <id> [--title TITLE] [--mode mention|builtin] [--agent CMD] [--cwd DIR] [--restart-agent]");
+      const mode = p.values.get("mode") as RoomMode | undefined;
+      const agentCmd = p.values.get("agent");
+      const hasAgentPatch = p.values.has("agent") || p.values.has("cwd") || p.values.has("alias");
+      const result = updateRoomConfig(id, {
+        ...(p.values.has("title") ? { title: p.values.get("title") } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(hasAgentPatch ? {
+          builtinAgent: {
+            ...(agentCmd !== undefined ? { argv: parseCommandArgv(agentCmd) } : {}),
+            ...(p.values.has("cwd") ? { cwd: p.values.get("cwd") } : {}),
+            ...(p.values.has("alias") ? { alias: p.values.get("alias") } : {}),
+          },
+        } : {}),
+        restartAgent: p.flags.has("restart-agent"),
+      }, home);
+      const hc = realHcClient();
+      if (result.killTarget) killOwnedBuiltinTerminal(hc, result.killTarget);
+      syncRoomDoc(result.room, hc, home);
+      syncRoomsIndexDoc(hc, home);
+      await wakeDaemon(home);
+      return printOut(
+        p,
+        result.room,
+        `Updated #${result.room.id} (mode=${result.room.mode ?? "mention"}${result.room.builtin_agent ? `, agent=${result.room.builtin_agent.argv.join(" ")}` : ""})`,
+      );
     }
     case "ls":
     case "list": {
@@ -198,10 +242,24 @@ async function cmdRoom(args: string[]): Promise<number> {
     case "delete":
     case "rm": {
       const p = parseArgs(rest, []);
-      const id = p.pos[0];
-      if (!id) throw new ChatError("Usage: herdr-chat room delete <id>");
-      const removed = deleteRoom(id, home);
+      const rawId = p.pos[0];
+      if (!rawId) throw new ChatError("Usage: herdr-chat room delete <id>");
+      const id = assertRoomId(rawId);
       const hc = realHcClient();
+      // Hold the room's dispatch lock across read -> kill -> delete so the daemon's
+      // routeRoom cannot auto-respawn a replacement session mid-delete.
+      const removed = withDispatchLock(id, () => {
+        const existing = loadRoom(id, home);
+        if (existing.builtin_agent?.terminal) {
+          killOwnedBuiltinTerminal(hc, {
+            terminal: existing.builtin_agent.terminal,
+            roomId: existing.id,
+            sessionId: existing.builtin_agent.session_id ?? null,
+            legacyTerminal: existing.builtin_agent.legacy_terminal ?? null,
+          });
+        }
+        return deleteRoom(id, home);
+      }, home);
       deleteRoomDoc(removed.id, hc);
       syncRoomsIndexDoc(hc, home);
       await wakeDaemon(home);
