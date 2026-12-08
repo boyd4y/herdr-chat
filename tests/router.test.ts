@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverLiveAgents, resolveMention } from "../src/discovery.ts";
 import { buildAgentLaunchArgv, HcError, type HcClient } from "../src/hc.ts";
+import { buildBuiltinResumeArgv, codexSessionMarker, discoverCodexSession, discoverCodexSessionId } from "../src/resume.ts";
 import { killOwnedBuiltinTerminal, routeAllRooms, routeRoom } from "../src/router.ts";
 import { appendMessage, createRoom, deleteRoom, joinRoomMember, loadRoom, resumeRoom, saveRoom, updateRoomConfig } from "../src/store.ts";
 import type { HcTerminal } from "../src/types.ts";
@@ -415,14 +416,14 @@ test("exited built-in terminal is automatically replaced on follow-up and delive
   client.killTerminal = term => { killed.push(term); };
   client.startTerminal = opts => {
     const addr = `t-rec-${++n}`;
-    terminals.push(makeTerminal({ address: addr, cwd: opts.cwd ?? "/tmp", status: { app: "codex", state: "idle" }, labels: opts.labels ?? {} }));
+    terminals.push(makeTerminal({ address: addr, cwd: opts.cwd ?? "/tmp", status: { app: "pi", state: "idle" }, labels: opts.labels ?? {} }));
     return { address: addr };
   };
 
-  createRoom("recover", { mode: "builtin", builtinAgent: { argv: ["codex"] }, home });
+  createRoom("recover", { mode: "builtin", builtinAgent: { argv: ["pi"] }, home });
   appendMessage("recover", { text: "first task", from: "you", fromType: "human", home });
   expect(routeAllRooms(client, { home, syncDoc: false })).toEqual([
-    { room: "recover", terminal: "t-rec-1", alias: "codex", state: "delivered", seq: 1 },
+    { room: "recover", terminal: "t-rec-1", alias: "pi", state: "delivered", seq: 1 },
   ]);
 
   // Bound terminal t-rec-1 exits.
@@ -432,7 +433,7 @@ test("exited built-in terminal is automatically replaced on follow-up and delive
   appendMessage("recover", { text: "follow-up after crash", from: "you", fromType: "human", home });
   const res1 = routeAllRooms(client, { home, syncDoc: false });
   const res2 = routeAllRooms(client, { home, syncDoc: false });
-  expect(res1).toEqual([{ room: "recover", terminal: "t-rec-2", alias: "codex", state: "delivered", seq: 2 }]);
+  expect(res1).toEqual([{ room: "recover", terminal: "t-rec-2", alias: "pi", state: "delivered", seq: 2 }]);
   expect(res2).toEqual([]);
   expect(killed).toEqual([]);
   expect(loadRoom("recover", home).builtin_agent?.terminal).toBe("t-rec-2");
@@ -799,3 +800,447 @@ test("buildAgentLaunchArgv runs shell functions with exported env, ignores start
     rmSync(zdir, { recursive: true, force: true });
   }
 });
+
+test("built-in Pi and Claude sessions auto-resume by session_id after exit and rotate on Restart session", () => withTempHome(home => {
+  const terminals: HcTerminal[] = [];
+  const spawnArgvs: string[][] = [];
+  const { client } = fakeHc(terminals);
+  client.startTerminal = opts => {
+    spawnArgvs.push(opts.argv);
+    const addr = `t-res-${spawnArgvs.length}`;
+    const app = opts.argv[0]?.includes("claude") ? "claude-code" : "pi";
+    terminals.push(makeTerminal({ address: addr, cwd: opts.cwd ?? "/tmp/ws", state: "live", status: { app, state: "idle" }, labels: opts.labels ?? {} }));
+    return { address: addr, cwd: opts.cwd ?? "/tmp/ws" };
+  };
+
+  // --- Pi: idempotent --session-dir + --session-id ---
+  const piRoom = createRoom("pi-resume", { mode: "builtin", builtinAgent: { argv: ["pi", "--model", "opus"], cwd: "/tmp/ws" }, home });
+  const piSid1 = piRoom.builtin_agent!.session_id!;
+  appendMessage("pi-resume", { text: "first", from: "you", fromType: "human", home });
+  expect(routeAllRooms(client, { home, syncDoc: false })[0]?.state).toBe("delivered");
+  expect(spawnArgvs[0]).toEqual(["pi", "--model", "opus", "--session-dir", join(home, "rooms", "pi-resume", "sessions"), "--session-id", piSid1]);
+
+  // Simulate user closing a kept pane -> terminal exits. Next message resumes SAME session_id.
+  terminals[0]!.state = "finished";
+  appendMessage("pi-resume", { text: "second", from: "you", fromType: "human", home });
+  expect(routeAllRooms(client, { home, syncDoc: false })[0]?.state).toBe("delivered");
+  expect(spawnArgvs[1]).toEqual(["pi", "--model", "opus", "--session-dir", join(home, "rooms", "pi-resume", "sessions"), "--session-id", piSid1]);
+
+  // Restart session rotates session_id -> starts fresh conversation.
+  const piRestarted = updateRoomConfig("pi-resume", { restartAgent: true }, home);
+  const piSid2 = piRestarted.room.builtin_agent!.session_id!;
+  expect(piSid2).not.toBe(piSid1);
+  expect(piRestarted.room.builtin_agent!.resume_id).toBeUndefined();
+  terminals[1]!.state = "finished";
+  appendMessage("pi-resume", { text: "third", from: "you", fromType: "human", home });
+  expect(routeAllRooms(client, { home, syncDoc: false })[0]?.state).toBe("delivered");
+  expect(spawnArgvs[2]).toEqual(["pi", "--model", "opus", "--session-dir", join(home, "rooms", "pi-resume", "sessions"), "--session-id", piSid2]);
+
+  // --- Claude Code: --session-id on first start, --resume after delivery, fresh --session-id on Restart ---
+  const claudeRoom = createRoom("claude-resume", { mode: "builtin", builtinAgent: { argv: ["claude"], cwd: "/tmp/ws" }, home });
+  const cSid1 = claudeRoom.builtin_agent!.session_id!;
+  appendMessage("claude-resume", { text: "hello claude", from: "you", fromType: "human", home });
+  expect(routeAllRooms(client, { home, syncDoc: false })[0]?.state).toBe("delivered");
+  expect(spawnArgvs[3]).toEqual(["claude", "--session-id", cSid1]);
+  expect(loadRoom("claude-resume", home).builtin_agent?.resume_id).toBe(cSid1);
+
+  // Kept pane closed -> next message uses --resume <cSid1>.
+  terminals[3]!.state = "finished";
+  appendMessage("claude-resume", { text: "follow up", from: "you", fromType: "human", home });
+  expect(routeAllRooms(client, { home, syncDoc: false })[0]?.state).toBe("delivered");
+  expect(spawnArgvs[4]).toEqual(["claude", "--resume", cSid1]);
+
+  // Restart session -> clears resume_id and uses new --session-id <cSid2>.
+  const cRestarted = updateRoomConfig("claude-resume", { restartAgent: true }, home);
+  const cSid2 = cRestarted.room.builtin_agent!.session_id!;
+  expect(cSid2).not.toBe(cSid1);
+  expect(cRestarted.room.builtin_agent!.resume_id).toBeUndefined();
+  terminals[4]!.state = "finished";
+  appendMessage("claude-resume", { text: "fresh topic", from: "you", fromType: "human", home });
+  expect(routeAllRooms(client, { home, syncDoc: false })[0]?.state).toBe("delivered");
+  expect(spawnArgvs[5]).toEqual(["claude", "--session-id", cSid2]);
+
+  // Explicit user session flags and Codex subcommands (including after leading global flags) are never overwritten.
+  expect(buildBuiltinResumeArgv(["pi", "--no-session"], { sessionId: "u1", sessionDir: "/tmp/s" })).toEqual(["pi", "--no-session"]);
+  expect(buildBuiltinResumeArgv(["claude", "--continue"], { sessionId: "u1", resumeId: "u1" })).toEqual(["claude", "--continue"]);
+  expect(buildBuiltinResumeArgv(["codex", "resume", "custom-id"], { sessionId: "u1", resumeId: "u2" })).toEqual(["codex", "resume", "custom-id"]);
+  expect(buildBuiltinResumeArgv(["codex", "--model", "o3", "resume", "EXPLICIT"], { sessionId: "u1", resumeId: "OTHER" })).toEqual([
+    "codex", "--model", "o3", "resume", "EXPLICIT",
+  ]);
+  expect(buildBuiltinResumeArgv(["codex", "-m", "o3", "--search", "exec", "check"], { sessionId: "u1", resumeId: "OTHER" })).toEqual([
+    "codex", "-m", "o3", "--search", "exec", "check",
+  ]);
+  // Codex with an initial startup positional prompt: resume puts SESSION_ID in the right slot and drops the startup prompt.
+  expect(buildBuiltinResumeArgv(["codex", "Review this repo"], { sessionId: "u1", resumeId: "ID-1" })).toEqual([
+    "codex", "resume", "ID-1",
+  ]);
+  expect(buildBuiltinResumeArgv(["codex", "--model", "o3", "Review this repo"], { sessionId: "u1", resumeId: "ID-1" })).toEqual([
+    "codex", "resume", "--model", "o3", "ID-1",
+  ]);
+}));
+
+test("pre-upgrade bare Claude resumes real native ID when identifiable, and prompts user instead of silently starting fresh when unidentifiable", () => withTempHome(home => {
+  const fakeClaudeDir = mkdtempSync(join(tmpdir(), "herdr-chat-claude-home-"));
+  const wsDir = mkdtempSync(join(tmpdir(), "herdr-chat-claude-ws-"));
+  const prevClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = fakeClaudeDir;
+  try {
+    const terminals: HcTerminal[] = [];
+    const spawnArgvs: string[][] = [];
+    const { client } = fakeHc(terminals);
+    client.startTerminal = opts => {
+      spawnArgvs.push(opts.argv);
+      const addr = `t-claude-new-${spawnArgvs.length}`;
+      terminals.push(makeTerminal({ address: addr, cwd: wsDir, state: "live", status: { app: "claude-code", state: "idle" }, labels: opts.labels ?? {} }));
+      return { address: addr, cwd: wsDir };
+    };
+
+    // --- Case 1: Pre-upgrade bare Claude whose real native UUID IS identifiable in ~/.claude/projects ---
+    const nativeUuid = "b4404917-8a08-4d89-a0b7-7ea64056ad1c";
+    const projDir = join(fakeClaudeDir, "projects", "-tmp-ws");
+    mkdirSync(projDir, { recursive: true });
+
+    const r1 = createRoom("legacy-claude-ok", { mode: "builtin", builtinAgent: { argv: ["claude"], cwd: wsDir }, home });
+    const sid1 = r1.builtin_agent!.session_id!;
+    r1.builtin_agent!.terminal = "t-legacy-ok";
+    r1.builtin_agent!.ready = true;
+    saveRoom(r1, home);
+    // Write Claude log AFTER room creation with a real record timestamp >= r1.created_at.
+    writeFileSync(
+      join(projDir, `${nativeUuid}.jsonl`),
+      `${JSON.stringify({ type: "user", sessionId: nativeUuid, cwd: wsDir, timestamp: new Date(Date.parse(r1.created_at) + 1000).toISOString(), message: { role: "user", content: `[herdr-chat · #legacy-claude-ok] You (@claude) were mentioned` } })}\n`,
+    );
+    terminals.push(makeTerminal({
+      address: "t-legacy-ok",
+      cwd: wsDir,
+      state: "live",
+      status: { app: "claude-code", state: "idle" },
+      labels: { "herdr.chat.builtin": "legacy-claude-ok", "herdr.chat.builtin_session": sid1 },
+    }));
+
+    // #1 delivers to live pre-upgrade Claude -> discovers and records its real native UUID (NOT room's sid1!).
+    appendMessage("legacy-claude-ok", { text: "msg 1", from: "you", fromType: "human", home });
+    expect(routeRoom("legacy-claude-ok", client, { home, syncDoc: false })[0]?.state).toBe("delivered");
+    expect(loadRoom("legacy-claude-ok", home).builtin_agent?.resume_id).toBe(nativeUuid);
+
+    // Pane closes -> resumes the REAL native pre-upgrade Claude conversation!
+    terminals[0]!.state = "finished";
+    appendMessage("legacy-claude-ok", { text: "msg 2", from: "you", fromType: "human", home });
+    expect(routeRoom("legacy-claude-ok", client, { home, syncDoc: false })[0]?.state).toBe("delivered");
+    expect(spawnArgvs[0]).toEqual(["claude", "--resume", nativeUuid]);
+
+    // --- Case 2: Pre-upgrade bare Claude with NO identifiable built-in session on disk ---
+    // Must reject: (a) external `@helper` Claude in same room, (b) deleted earlier same-named room
+    // even 1 second before `created_at`, and (c) recently-modified log missing a record timestamp.
+    const r2 = createRoom("legacy-claude-missing", { mode: "builtin", builtinAgent: { argv: ["claude"], cwd: wsDir }, home });
+    const sid2 = r2.builtin_agent!.session_id!;
+    const helperUuid = "cccccccc-0000-4000-8000-000000000001";
+    const oneSecBeforeUuid = "dddddddd-0000-4000-8000-000000000002";
+    const noTimestampUuid = "eeeeeeee-0000-4000-8000-000000000003";
+    const oneSecBefore = new Date(Date.parse(r2.created_at) - 1_000).toISOString();
+    writeFileSync(
+      join(projDir, `${helperUuid}.jsonl`),
+      `${JSON.stringify({ type: "user", sessionId: helperUuid, cwd: wsDir, timestamp: new Date(Date.parse(r2.created_at) + 1_000).toISOString(), message: { role: "user", content: `[herdr-chat · #legacy-claude-missing] You (@helper) were mentioned in group chat "legacy-claude-missing".` } })}\n`,
+    );
+    writeFileSync(
+      join(projDir, `${oneSecBeforeUuid}.jsonl`),
+      `${JSON.stringify({ type: "user", sessionId: oneSecBeforeUuid, cwd: wsDir, timestamp: oneSecBefore, message: { role: "user", content: `[herdr-chat · #legacy-claude-missing] You (@claude) were mentioned in group chat "legacy-claude-missing".` } })}\n`,
+    );
+    writeFileSync(
+      join(projDir, `${noTimestampUuid}.jsonl`),
+      `${JSON.stringify({ type: "user", sessionId: noTimestampUuid, cwd: wsDir, message: { role: "user", content: `[herdr-chat · #legacy-claude-missing] You (@claude) were mentioned in group chat "legacy-claude-missing".` } })}\n`,
+    );
+    r2.builtin_agent!.terminal = "t-legacy-missing";
+    r2.builtin_agent!.ready = true;
+    saveRoom(r2, home);
+    terminals.push(makeTerminal({
+      address: "t-legacy-missing",
+      cwd: wsDir,
+      state: "live",
+      status: { app: "claude-code", state: "idle" },
+      labels: { "herdr.chat.builtin": "legacy-claude-missing", "herdr.chat.builtin_session": sid2 },
+    }));
+
+    appendMessage("legacy-claude-missing", { text: "msg 1", from: "you", fromType: "human", home });
+    expect(routeRoom("legacy-claude-missing", client, { home, syncDoc: false })[0]?.state).toBe("delivered");
+    expect(loadRoom("legacy-claude-missing", home).builtin_agent?.resume_id).toBeUndefined();
+
+    // Pane closes -> MUST NOT silently spawn a fresh `--session-id` conversation; pauses with recovery notice!
+    terminals.find(t => t.address === "t-legacy-missing")!.state = "finished";
+    appendMessage("legacy-claude-missing", { text: "msg 2", from: "you", fromType: "human", home });
+    const blocked = routeRoom("legacy-claude-missing", client, { home, syncDoc: false });
+    expect(blocked[0]?.state).toBe("failed");
+    expect(blocked[0]?.reason).toContain("Restart session");
+    expect(spawnArgvs).toHaveLength(1); // still only Case 1's spawn; Case 2 did NOT silently spawn!
+    expect(loadRoom("legacy-claude-missing", home).notices?.some(n => n.text.includes("cannot resume pre-upgrade Claude session"))).toBe(true);
+
+    // User explicitly chooses Restart session -> now starts a fresh conversation cleanly.
+    const restarted = updateRoomConfig("legacy-claude-missing", { restartAgent: true }, home);
+    appendMessage("legacy-claude-missing", { text: "msg 3 fresh", from: "you", fromType: "human", home });
+    expect(routeRoom("legacy-claude-missing", client, { home, syncDoc: false })[0]?.state).toBe("delivered");
+    expect(spawnArgvs[1]).toEqual(["claude", "--session-id", restarted.room.builtin_agent!.session_id!]);
+  } finally {
+    if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
+    rmSync(fakeClaudeDir, { recursive: true, force: true });
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+}));
+
+test("Codex discovery ignores tool-output marker mentions, reads past 4 MiB, and pauses with notice instead of silently starting fresh", () => withTempHome(home => {
+  const fakeCodexHome = mkdtempSync(join(tmpdir(), "herdr-chat-codex-edge-"));
+  const wsDir = mkdtempSync(join(tmpdir(), "herdr-chat-codex-ws-"));
+  const prevCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = fakeCodexHome;
+  try {
+    const now = new Date();
+    const y = String(now.getUTCFullYear());
+    const m = String(now.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(now.getUTCDate()).padStart(2, "0");
+    const sessDayDir = join(fakeCodexHome, "sessions", y, m, d);
+    mkdirSync(sessDayDir, { recursive: true });
+
+    const sidA = "11111111-1111-4111-8111-111111111111";
+    const markerA = codexSessionMarker(sidA);
+    const uuidA = "01a255a1-0000-7000-8000-aaaaaaaaaaaa";
+    const uuidB = "01a255a1-0000-7000-8000-bbbbbbbbbbbb";
+
+    // Rollout A has > 4.2 MiB of developer setup BEFORE A's real structured user_message header.
+    const bigPad = "x".repeat(4_300_000);
+    writeFileSync(
+      join(sessDayDir, `rollout-2026-12-08T20-30-01-${uuidA}.jsonl`),
+      `${JSON.stringify({ timestamp: now.toISOString(), type: "session_meta", payload: { id: uuidA, cwd: wsDir } })}\n` +
+      `${JSON.stringify({ type: "response_item", payload: { type: "message", role: "developer", content: bigPad } })}\n` +
+      `${JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: `[herdr-chat · #room-a · ${markerA}] You (@codex) were mentioned` } })}\n`,
+    );
+
+    // Newer Rollout B only quotes A's marker inside a tool output (and assistant text), NEVER as a user delivery header.
+    writeFileSync(
+      join(sessDayDir, `rollout-2026-12-08T20-30-09-${uuidB}.jsonl`),
+      `${JSON.stringify({ timestamp: now.toISOString(), type: "session_meta", payload: { id: uuidB, cwd: wsDir } })}\n` +
+      `${JSON.stringify({ type: "response_item", payload: { type: "function_call_output", output: `log line: [herdr-chat · #room-a · ${markerA}]` } })}\n` +
+      `${JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: `[herdr-chat · #room-a · ${markerA}]` } })}\n`,
+    );
+
+    // Must return uuidA (ignoring tool-output mention in newer B, and reading past 4 MiB in A).
+    expect(discoverCodexSession({
+      sessionId: sidA,
+      roomId: "room-a",
+      cwd: wsDir,
+      spawnedAt: now.toISOString(),
+      codexHome: fakeCodexHome,
+      nowMs: now.getTime(),
+    })).toEqual({ kind: "found", id: uuidA });
+
+    // Exhaustive scan past 100 candidates: with 101+ rollout files in the same folder where BOTH
+    // the oldest (past index 100) and newest match the same marker, must return `ambiguous` (never `found`).
+    for (let i = 0; i < 101; i++) {
+      const fillerId = `01a255a1-0000-7000-8000-${String(i).padStart(12, "0")}`;
+      writeFileSync(
+        join(sessDayDir, `rollout-2026-12-08T20-31-${String(i).padStart(3, "0")}-${fillerId}.jsonl`),
+        `${JSON.stringify({ timestamp: now.toISOString(), type: "session_meta", payload: { id: fillerId, cwd: wsDir } })}\n`,
+      );
+    }
+    const uuidDup = "01a255a1-0000-7000-8000-cccccccccccc";
+    writeFileSync(
+      join(sessDayDir, `rollout-2026-12-08T20-35-00-${uuidDup}.jsonl`),
+      `${JSON.stringify({ timestamp: now.toISOString(), type: "session_meta", payload: { id: uuidDup, cwd: wsDir } })}\n` +
+      `${JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: `[herdr-chat · #room-a · ${markerA}] You (@codex) were mentioned` } })}\n`,
+    );
+    const ambig = discoverCodexSession({
+      sessionId: sidA,
+      roomId: "room-a",
+      cwd: wsDir,
+      spawnedAt: now.toISOString(),
+      codexHome: fakeCodexHome,
+      nowMs: now.getTime(),
+    });
+    expect(ambig.kind).toBe("ambiguous");
+
+    // Long-running Codex session (>14 days old, e.g. 21 days): original rollout in spawned_at's date folder
+    // must still be found when alone AND trigger `ambiguous` if a second matching rollout appears today.
+    const oldDate = new Date(now.getTime() - 21 * 86_400_000);
+    const oldDir = join(
+      fakeCodexHome,
+      "sessions",
+      String(oldDate.getUTCFullYear()),
+      String(oldDate.getUTCMonth() + 1).padStart(2, "0"),
+      String(oldDate.getUTCDate()).padStart(2, "0"),
+    );
+    mkdirSync(oldDir, { recursive: true });
+    const sidLong = "22222222-2222-4222-8222-222222222222";
+    const markerLong = codexSessionMarker(sidLong);
+    const uuidOld = "01a255a1-0000-7000-8000-dddddddddddd";
+    writeFileSync(
+      join(oldDir, `rollout-old-${uuidOld}.jsonl`),
+      `${JSON.stringify({ timestamp: oldDate.toISOString(), type: "session_meta", payload: { id: uuidOld, cwd: wsDir } })}\n` +
+      `${JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: `[herdr-chat · #long-room · ${markerLong}] You (@codex) were mentioned` } })}\n`,
+    );
+    expect(discoverCodexSession({
+      sessionId: sidLong,
+      roomId: "long-room",
+      cwd: wsDir,
+      spawnedAt: oldDate.toISOString(),
+      codexHome: fakeCodexHome,
+      nowMs: now.getTime(),
+    })).toEqual({ kind: "found", id: uuidOld });
+
+    const uuidTodayDup = "01a255a1-0000-7000-8000-eeeeeeeeeeee";
+    writeFileSync(
+      join(sessDayDir, `rollout-today-${uuidTodayDup}.jsonl`),
+      `${JSON.stringify({ timestamp: now.toISOString(), type: "session_meta", payload: { id: uuidTodayDup, cwd: wsDir } })}\n` +
+      `${JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: `[herdr-chat · #long-room · ${markerLong}] You (@codex) were mentioned` } })}\n`,
+    );
+    expect(discoverCodexSession({
+      sessionId: sidLong,
+      roomId: "long-room",
+      cwd: wsDir,
+      spawnedAt: oldDate.toISOString(),
+      codexHome: fakeCodexHome,
+      nowMs: now.getTime(),
+    }).kind).toBe("ambiguous");
+
+    // If an already-delivered Codex room has NO matching rollout on disk, router must pause with a notice instead of silently spawning bare codex.
+    const terminals: HcTerminal[] = [];
+    const spawnArgvs: string[][] = [];
+    const { client } = fakeHc(terminals);
+    client.startTerminal = opts => {
+      spawnArgvs.push(opts.argv);
+      const addr = `t-lost-${spawnArgvs.length}`;
+      terminals.push(makeTerminal({ address: addr, cwd: wsDir, state: "live", status: { app: "codex", state: "idle" }, labels: opts.labels ?? {} }));
+      return { address: addr, cwd: wsDir };
+    };
+    const lost = createRoom("codex-lost", { mode: "builtin", builtinAgent: { argv: ["codex"], cwd: wsDir }, home });
+    appendMessage("codex-lost", { text: "first", from: "you", fromType: "human", home });
+    expect(routeRoom("codex-lost", client, { home, syncDoc: false, now })[0]?.state).toBe("delivered");
+    expect(spawnArgvs).toHaveLength(1);
+    expect(loadRoom("codex-lost", home).builtin_agent?.resume_id).toBeUndefined();
+
+    // Terminal exits without any matching rollout file -> must NOT silently spawn a second bare `codex`!
+    terminals[0]!.state = "finished";
+    appendMessage("codex-lost", { text: "second", from: "you", fromType: "human", home });
+    const res = routeRoom("codex-lost", client, { home, syncDoc: false, now });
+    expect(res[0]?.state).toBe("failed");
+    expect(res[0]?.reason).toContain("cannot resume previous Codex session");
+    expect(spawnArgvs).toHaveLength(1);
+    expect(lost.id).toBe("codex-lost");
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    rmSync(fakeCodexHome, { recursive: true, force: true });
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+}));
+
+test("built-in Codex proves rollout ownership across concurrent same-cwd rooms, external Codex, and Restart session", () => withTempHome(home => {
+  const fakeCodexHome = mkdtempSync(join(tmpdir(), "herdr-chat-codex-home-"));
+  const wsDir = mkdtempSync(join(tmpdir(), "herdr-chat-ws-"));
+  const prevCodexHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = fakeCodexHome;
+  try {
+    const terminals: HcTerminal[] = [];
+    const spawnLog: Array<{ roomId: string; argv: string[]; addr: string }> = [];
+    const { client } = fakeHc(terminals);
+    const now = new Date();
+    const y = String(now.getUTCFullYear());
+    const m = String(now.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(now.getUTCDate()).padStart(2, "0");
+    const sessDayDir = join(fakeCodexHome, "sessions", y, m, d);
+    mkdirSync(sessDayDir, { recursive: true });
+
+    // External Codex rollout in the exact same cwd (newest mtime, no herdr-chat marker).
+    writeFileSync(
+      join(sessDayDir, "rollout-2026-12-08T20-30-05-01a255a1-0000-7000-8000-external0000.jsonl"),
+      `${JSON.stringify({ timestamp: now.toISOString(), type: "session_meta", payload: { id: "01a255a1-0000-7000-8000-external0000", cwd: wsDir, timestamp: now.toISOString() } })}\n` +
+      `${JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "external user prompt" } })}\n`,
+    );
+
+    const rolloutForTerminal = new Map<string, { uuid: string; file: string }>();
+    let seqUuid = 0;
+    client.startTerminal = opts => {
+      const addr = `t-codex-${spawnLog.length + 1}`;
+      const roomId = opts.labels?.["herdr.chat.builtin"] ?? "unknown";
+      spawnLog.push({ roomId, argv: opts.argv, addr });
+      terminals.push(makeTerminal({ address: addr, cwd: wsDir, state: "live", status: { app: "codex", state: "idle" }, labels: opts.labels ?? {} }));
+      if (opts.argv[1] !== "resume") {
+        seqUuid++;
+        const uuid = `01a255a1-0000-7000-8000-00000000000${seqUuid}`;
+        const file = join(sessDayDir, `rollout-2026-12-08T20-30-0${seqUuid}-${uuid}.jsonl`);
+        writeFileSync(
+          file,
+          `${JSON.stringify({ timestamp: now.toISOString(), type: "session_meta", payload: { id: uuid, cwd: wsDir, timestamp: now.toISOString() } })}\n`,
+        );
+        rolloutForTerminal.set(addr, { uuid, file });
+      }
+      return { address: addr, cwd: wsDir };
+    };
+    const origSend = client.sendTerminal.bind(client);
+    client.sendTerminal = (terminal, text, caller) => {
+      const res = origSend(terminal, text, caller);
+      const r = rolloutForTerminal.get(terminal);
+      if (r) {
+        // Real Codex appends the delivered user prompt verbatim into its rollout jsonl.
+        writeFileSync(r.file, `${JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: text } })}\n`, { flag: "a" });
+      }
+      return res;
+    };
+
+    // Room A and Room B share the EXACT same cwd and start back-to-back before either claims its rollout.
+    const roomA = createRoom("codex-a", { mode: "builtin", builtinAgent: { argv: ["codex", "--model", "o3"], cwd: wsDir }, home });
+    const roomB = createRoom("codex-b", { mode: "builtin", builtinAgent: { argv: ["codex", "--model", "o3"], cwd: wsDir }, home });
+    appendMessage("codex-a", { text: "task A", from: "you", fromType: "human", home });
+    appendMessage("codex-b", { text: "task B", from: "you", fromType: "human", home });
+
+    // Deliver A and B: each must discover ITS OWN rollout UUID (never each other's, never external's).
+    routeRoom("codex-a", client, { home, syncDoc: false, now });
+    routeRoom("codex-b", client, { home, syncDoc: false, now });
+    const uuidA1 = loadRoom("codex-a", home).builtin_agent?.resume_id;
+    const uuidB1 = loadRoom("codex-b", home).builtin_agent?.resume_id;
+    expect(uuidA1).toBe("01a255a1-0000-7000-8000-000000000001");
+    expect(uuidB1).toBe("01a255a1-0000-7000-8000-000000000002");
+
+    // Even with zero exclusions, querying for A's session_id NEVER returns B's or external's rollout.
+    expect(discoverCodexSessionId({
+      sessionId: roomA.builtin_agent!.session_id!,
+      cwd: wsDir,
+      spawnedAt: now.toISOString(),
+      codexHome: fakeCodexHome,
+      nowMs: now.getTime(),
+    })).toBe(uuidA1!);
+    expect(discoverCodexSessionId({
+      sessionId: roomB.builtin_agent!.session_id!,
+      cwd: wsDir,
+      spawnedAt: now.toISOString(),
+      codexHome: fakeCodexHome,
+      nowMs: now.getTime(),
+    })).toBe(uuidB1!);
+
+    // Close Room A's pane -> next message resumes Room A's exact UUID (not B's).
+    terminals.find(t => t.address === "t-codex-1")!.state = "finished";
+    appendMessage("codex-a", { text: "continue A", from: "you", fromType: "human", home });
+    routeRoom("codex-a", client, { home, syncDoc: false, now });
+    expect(spawnLog[2]).toEqual({ roomId: "codex-a", addr: "t-codex-3", argv: ["codex", "resume", "--model", "o3", uuidA1!] });
+
+    // Restart session on Room A (same timestamp!) -> must NOT reclaim uuidA1; starts fresh, gets uuidA2, and after close resumes uuidA2.
+    updateRoomConfig("codex-a", { restartAgent: true }, home);
+    expect(loadRoom("codex-a", home).builtin_agent?.resume_id).toBeUndefined();
+    terminals.find(t => t.address === "t-codex-3")!.state = "finished";
+    appendMessage("codex-a", { text: "fresh A", from: "you", fromType: "human", home });
+    routeRoom("codex-a", client, { home, syncDoc: false, now });
+    expect(spawnLog[3]).toEqual({ roomId: "codex-a", addr: "t-codex-4", argv: ["codex", "--model", "o3"] });
+    const uuidA2 = loadRoom("codex-a", home).builtin_agent?.resume_id;
+    expect(uuidA2).toBe("01a255a1-0000-7000-8000-000000000003");
+    expect(uuidA2).not.toBe(uuidA1);
+
+    // Close the restarted Room A pane -> resumes uuidA2!
+    terminals.find(t => t.address === "t-codex-4")!.state = "finished";
+    appendMessage("codex-a", { text: "continue fresh A", from: "you", fromType: "human", home });
+    routeRoom("codex-a", client, { home, syncDoc: false, now });
+    expect(spawnLog[4]).toEqual({ roomId: "codex-a", addr: "t-codex-5", argv: ["codex", "resume", "--model", "o3", uuidA2!] });
+  } finally {
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    rmSync(fakeCodexHome, { recursive: true, force: true });
+    rmSync(wsDir, { recursive: true, force: true });
+  }
+}));

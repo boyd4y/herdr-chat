@@ -1027,3 +1027,14 @@ export function resolveAgentOpenAction(handleOrTerminal, { room = null, agents =
   }
   return { action: "focus", terminal: termAddr };
 }
+
+/**
+ * Returns the room's current built-in terminal address iff it currently has a
+ * visible/kept Herdr pane (so the UI can offer "Park to background").
+ */
+export function keptBuiltinTerminal(room, paneList = []) {
+  if (room?.mode !== "builtin") return null;
+  const term = room.builtin_agent?.terminal ?? null;
+  if (!term) return null;
+  return paneList.some(p => p?.terminal === term) ? term : null;
+}

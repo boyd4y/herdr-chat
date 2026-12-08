@@ -21,7 +21,7 @@ export interface HcClient {
   listTerminals(labels?: Record<string, string>): HcTerminal[];
   getTerminal(terminal: string): HcTerminal;
   sendTerminal(terminal: string, text: string, caller?: string): { started?: boolean | null };
-  startTerminal?(options: StartTerminalOptions): { address: string };
+  startTerminal?(options: StartTerminalOptions): { address: string; cwd?: string };
   killTerminal?(terminal: string): void;
   getDoc<T = unknown>(name: string): { value: T | null; version: number };
   setDoc(name: string, version: number, value: unknown): void;
@@ -87,7 +87,7 @@ export function realHcClient(): HcClient {
     },
     startTerminal(options) {
       if (!options.argv?.length) throw new HcError("startTerminal requires a non-empty argv");
-      const res = rpcCall<{ address?: string; terminal?: string }>("terminal.run", {
+      const res = rpcCall<{ address?: string; terminal?: string; cwd?: string }>("terminal.run", {
         argv: buildAgentLaunchArgv(options.argv),
         ...(options.cwd ? { cwd: options.cwd } : {}),
         ...(options.labels && Object.keys(options.labels).length ? { labels: options.labels } : {}),
@@ -97,7 +97,7 @@ export function realHcClient(): HcClient {
       }, 15_000);
       const address = res?.address ?? res?.terminal;
       if (!address) throw new HcError("terminal.run did not return a terminal address");
-      return { address };
+      return { address, ...(res?.cwd ? { cwd: res.cwd } : {}) };
     },
     killTerminal(terminal) {
       if (!terminal) return;

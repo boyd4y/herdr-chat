@@ -113,4 +113,12 @@ test("HerdrChatView.jumpToAgent uses terminal.peek only when activeRoom's built-
     { cmd: "layout.select", args: { stack: "stage", child: "work-stage" } },
     { cmd: "agent.focus", args: { terminal: "t-helper" } },
   ]);
+
+  // 4. Park to background calls terminal.park only (removes pane without killing process or switching stage).
+  mockPanes = [{ terminal: "t-pi-exited" }];
+  runCalls.length = 0;
+  let notified = 0;
+  view.parkBuiltinAgent(null, { notify: () => { notified++; } });
+  assert.deepEqual(runCalls, [{ cmd: "terminal.park", args: { terminal: "t-pi-exited" } }]);
+  assert.equal(notified, 1);
 });

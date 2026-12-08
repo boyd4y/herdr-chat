@@ -11,7 +11,7 @@ import {
 } from "herdr";
 import {
   activeMemberSignals, applyRefreshPage, buildRoomConfigCliArgs, chatArgv, compactAge, composeMessageWithFiles, fileBaseName,
-  filterMentionCandidates, filterVisibleAgents, findViewportBottomSeq, formatCommandArgv, formatLocalTime, enterCandidateFor, failedDraftDisposition, formatMessageMarkdown, isNearBottom, settledRoomId, isImagePath,
+  filterMentionCandidates, filterVisibleAgents, findViewportBottomSeq, formatCommandArgv, formatLocalTime, enterCandidateFor, failedDraftDisposition, formatMessageMarkdown, isNearBottom, keptBuiltinTerminal, settledRoomId, isImagePath,
   liveAgentsFromHerdr, measuredPrependDelta, memberNoReplyHint, mentionQueryAtCursor,
   mergeAttachedFiles, mergeMessages, prioritizeRoomMembers, resolveAgentOpenAction, resolveComposerEnter, roomLastActive, roomStatus, sameMessageGroup, scrollPinTop, selectRoomNoticeBanner, selectableKnownAgents, shouldLoadOlder, sliceHistoryPage, stepIndex, unreadCount, unzoomPx,
 } from "./model.js";
@@ -1065,6 +1065,13 @@ export default class HerdrChat extends View {
     if (decision.terminal) run("agent.focus", { terminal: decision.terminal });
   }
 
+  parkBuiltinAgent(terminal, cx) {
+    const target = terminal || keptBuiltinTerminal(this.activeRoom, panes());
+    if (!target) return;
+    run("terminal.park", { terminal: target });
+    if (cx) cx.notify();
+  }
+
   handleComposerEnter(shift, cx) {
     const candidate = this.enterCandidate;
     this.enterCandidate = null;
@@ -1453,6 +1460,8 @@ export default class HerdrChat extends View {
     }
 
     const members = Object.values(room.members ?? {});
+    const openPanes = panes();
+    const keptTerm = keptBuiltinTerminal(room, openPanes);
     const signals = activeMemberSignals(room, byTerminal);
     const canSend = (this.draft.trim().length > 0 || this.attachedFiles.length > 0) && !this.busy;
     const lastMsg = this.messages[this.messages.length - 1] ?? null;
@@ -1688,6 +1697,14 @@ export default class HerdrChat extends View {
               .child(this.statusGlyph(liveBuiltin?.status, t))
               .child(div().text_size(10.5).font_medium().text_color(t.muted).child(`built-in · ${label}`));
           })
+          .when(Boolean(keptTerm), el => el.child(
+            h_flex().id("stage-builtin-park").h(22).px(8).gap(4).rounded(99).bg(t.surface).border_1().border_color(t.border)
+              .items_center().cursor_pointer().text_size(10.5).font_medium().text_color(t.muted)
+              .hover(s => s.bg(t.hover).border_color(t.input).text_color(t.foreground))
+              .tooltip("Park built-in agent back to background without stopping it")
+              .on_click((_e, cx) => this.parkBuiltinAgent(keptTerm, cx))
+              .child("Park to background"),
+          ))
           .when((room.hop_count ?? 0) > 0 || room.paused, el => el.child(
             div().px(7).py(2).rounded(99).bg(room.paused ? t.surface : t.raised).border_1().border_color(room.paused ? t.blocked : t.border)
               .text_size(10.5).text_color(room.paused ? t.blocked : t.muted)
@@ -1698,10 +1715,14 @@ export default class HerdrChat extends View {
             const live = byTerminal.get(m.terminal);
             const noReply = memberNoReplyHint(m, live);
             const errTip = m.last_error ? ` · Error: ${m.last_error}` : "";
+            const isBuiltinMember = room.mode === "builtin" && room.builtin_agent?.terminal === m.terminal;
+            const clickTip = isBuiltinMember && keptTerm !== m.terminal
+              ? "Click to peek terminal"
+              : "Click to focus terminal";
             return h_flex().id(`chip-${m.terminal}`).h(26).px(8).gap(6).rounded(99).bg(t.surface)
               .border_1().border_color(m.last_error ? t.blocked : t.border)
               .items_center().cursor_pointer().hover(s => s.bg(t.hover).border_color(t.input))
-              .tooltip(`${live?.spaceName ?? m.alias} · ${live?.app ?? "offline"} (${live?.status ?? "offline"})${errTip} — Click to focus terminal`)
+              .tooltip(`${live?.spaceName ?? m.alias} · ${live?.app ?? "offline"} (${live?.status ?? "offline"})${errTip} — ${clickTip}`)
               .on_click(() => this.jumpToAgent(m.terminal))
               .child(this.agentIcon(live ?? { handle: m.alias }, t, 13))
               .child(div().text_size(11.5).font_medium().text_color(t.foreground).child(`@${m.alias}`))

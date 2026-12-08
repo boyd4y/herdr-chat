@@ -1,7 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { acceptsChatDelivery, discoverLiveAgents, resolveMention } from "./discovery.ts";
 import { HcError, type HcClient } from "./hc.ts";
-import { chatHome, tryWithDispatchLock, withRoomLock } from "./paths.ts";
+import { chatHome, roomDir, tryWithDispatchLock, withRoomLock } from "./paths.ts";
+import {
+  buildBuiltinResumePlan,
+  codexSessionMarker,
+  detectBuiltinAgentKind,
+  discoverCodexSession,
+  discoverLegacyClaudeSession,
+  hasExplicitSessionFlag,
+} from "./resume.ts";
 import { assertRoomId, listRooms, loadRoom, readMessages, saveRoom } from "./store.ts";
 import type { BuiltinKillTarget, ChatMessage, HcTerminal, LiveAgent, RoomRecord } from "./types.ts";
 
@@ -40,7 +49,12 @@ function readCommand(roomId: string, fromSeq: number, toSeq: number): string {
  * sequence numbers and the `herdr-chat read` range — never silently dropped,
  * because the whole batch is marked delivered.
  */
-export function buildChatPrompt(room: RoomRecord, unread: ChatMessage[], targetAlias: string): string {
+export function buildChatPrompt(
+  room: RoomRecord,
+  unread: ChatMessage[],
+  targetAlias: string,
+  opts?: { sessionMarker?: string },
+): string {
   const lineFor = (msg: ChatMessage, text: string) => {
     const sender = msg.from_type === "human" ? "you" : `@${msg.from}`;
     return `- [#${msg.seq} ${shortTime(msg.time)}] ${sender}: ${text}`;
@@ -69,8 +83,9 @@ export function buildChatPrompt(room: RoomRecord, unread: ChatMessage[], targetA
         ...picked,
       ]
     : picked;
+  const headerTag = opts?.sessionMarker ? `[herdr-chat · #${room.id} · ${opts.sessionMarker}]` : `[herdr-chat · #${room.id}]`;
   return [
-    `[herdr-chat · #${room.id}] You (@${targetAlias}) were mentioned in group chat "${room.title}".`,
+    `${headerTag} You (@${targetAlias}) were mentioned in group chat "${room.title}".`,
     `Unread messages (${unread.length}):`,
     ...lines,
     "",
@@ -238,6 +253,19 @@ export function killOwnedBuiltinTerminal(hc: HcClient, target: BuiltinKillTarget
   return true;
 }
 
+function otherRoomsResumeIds(roomId: string, home: string): Set<string> {
+  const used = new Set<string>();
+  try {
+    for (const r of listRooms({ home, includeArchived: true })) {
+      if (r.id === roomId) continue;
+      if (r.builtin_agent?.resume_id) used.add(r.builtin_agent.resume_id);
+    }
+  } catch {
+    // Best-effort exclusion set.
+  }
+  return used;
+}
+
 function routeRoomLocked(
   roomId: string,
   hc: HcClient,
@@ -267,6 +295,8 @@ function routeRoomLocked(
     cursor: number;
     roomCreatedAt: string;
     sessionId: string;
+    resumeId: string | null;
+    sessionDir: string;
     expectedTerminal: string | null;
   }
 
@@ -397,6 +427,10 @@ function routeRoomLocked(
         cfg.terminal = activeTerm;
         dirty = true;
       }
+      if (activeTerm && matchedTerm?.cwd && cfg.resolved_cwd !== matchedTerm.cwd) {
+        cfg.resolved_cwd = matchedTerm.cwd;
+        dirty = true;
+      }
       if (activeTerm && matchedAgent && !cfg.ready) {
         cfg.ready = true;
         cfg.failed_seq = null;
@@ -405,6 +439,8 @@ function routeRoomLocked(
       if (activeTerm && matchedAgent && clearSpawnFailureNotices(room)) {
         dirty = true;
       }
+      const agentKind = detectBuiltinAgentKind(cfg.argv);
+      const explicitSession = Boolean(agentKind && hasExplicitSessionFlag(agentKind, cfg.argv));
 
       const member = activeTerm ? room.members[activeTerm] : (cfg.terminal ? room.members[cfg.terminal] : undefined);
       // Room-owned delivery cursor survives session restarts and mode toggles.
@@ -441,20 +477,92 @@ function routeRoomLocked(
                 cursor,
                 roomCreatedAt: room.created_at,
                 sessionId,
+                resumeId: cfg.resume_id ?? null,
+                sessionDir: join(roomDir(roomId, home), "sessions"),
                 expectedTerminal: cfg.terminal,
               };
             }
           } else {
-            spawnBuiltin = {
-              argv: cfg.argv,
-              cwd: cfg.cwd,
-              alias,
-              firstSeq,
-              cursor,
-              roomCreatedAt: room.created_at,
-              sessionId,
-              expectedTerminal: cfg.terminal ?? null,
-            };
+            // If this room ALREADY delivered to a prior Codex or pre-upgrade bare Claude
+            // session and we still don't have its verified native resume_id, check the
+            // failure latch FIRST so repeated daemon passes do zero disk scanning; only
+            // scan once per message / Retry / config change.
+            const hasPriorSession = Boolean(cfg.terminal && (cfg.ready === true || (cfg.last_read_seq ?? 0) > 0));
+            const needsRecoveryCheck = hasPriorSession && !explicitSession && !cfg.resume_id
+              && (agentKind === "codex" || (agentKind === "claude" && !cfg.launched_session_id));
+
+            if (needsRecoveryCheck && cfg.failed_seq && latestSeq <= cfg.failed_seq) {
+              // Recovery failure already latched for this seq: do not re-scan disk on every daemon tick.
+            } else {
+              let recoveryBlockReason: string | null = null;
+              if (needsRecoveryCheck) {
+                if (agentKind === "codex") {
+                  const found = discoverCodexSession({
+                    sessionId,
+                    roomId,
+                    cwd: cfg.resolved_cwd || cfg.cwd || process.cwd(),
+                    spawnedAt: cfg.spawned_at,
+                    excludeIds: otherRoomsResumeIds(roomId, home),
+                    nowMs: now.getTime(),
+                  });
+                  if (found.kind === "found") {
+                    cfg.resume_id = found.id;
+                    dirty = true;
+                  } else {
+                    const detail = found.kind === "ambiguous"
+                      ? "multiple matching Codex sessions found"
+                      : "native Codex session ID not found";
+                    recoveryBlockReason = `cannot resume previous Codex session (${detail}) — use Room settings → Restart session to start fresh, or set "codex resume <id>"`;
+                  }
+                } else if (agentKind === "claude" && !cfg.launched_session_id) {
+                  const aliasCollision = Object.values(room.members).some(
+                    m => m.terminal !== cfg.terminal && m.alias.toLowerCase() === alias.toLowerCase(),
+                  );
+                  const found = aliasCollision
+                    ? ({ kind: "ambiguous", ids: [] } as const)
+                    : discoverLegacyClaudeSession({
+                        roomId,
+                        alias,
+                        roomCreatedAt: room.created_at,
+                        cwd: cfg.resolved_cwd || cfg.cwd || process.cwd(),
+                        excludeIds: otherRoomsResumeIds(roomId, home),
+                      });
+                  if (found.kind === "found") {
+                    cfg.resume_id = found.id;
+                    dirty = true;
+                  } else {
+                    const detail = found.kind === "ambiguous"
+                      ? "multiple matching Claude sessions found"
+                      : "native Claude session ID not found";
+                    recoveryBlockReason = `cannot resume pre-upgrade Claude session (${detail}) — use Room settings → Restart session to start fresh, or set "claude --resume <id>"`;
+                  }
+                }
+              }
+
+              if (recoveryBlockReason) {
+                cfg.failed_seq = latestSeq;
+                if (member) {
+                  member.last_error = recoveryBlockReason;
+                  member.failed_seq = latestSeq;
+                }
+                recordNotice(room, latestSeq, `Failed to start built-in agent: ${recoveryBlockReason}`, nowIso);
+                dirty = true;
+                outcomes.push({ room: roomId, terminal: cfg.terminal ?? undefined, alias, state: "failed", seq: latestSeq, reason: recoveryBlockReason });
+              } else {
+                spawnBuiltin = {
+                  argv: cfg.argv,
+                  cwd: cfg.cwd,
+                  alias,
+                  firstSeq,
+                  cursor,
+                  roomCreatedAt: room.created_at,
+                  sessionId,
+                  resumeId: cfg.resume_id ?? null,
+                  sessionDir: join(roomDir(roomId, home), "sessions"),
+                  expectedTerminal: cfg.terminal ?? null,
+                };
+              }
+            }
           }
         } else if (!matchedAgent) {
           // Terminal is live but hasn't reported agent status yet (still booting).
@@ -512,13 +620,18 @@ function routeRoomLocked(
       const self = agent.terminal.toLowerCase();
       const unread = messages.filter(m => m.seq > cursor && m.from_terminal?.toLowerCase() !== self);
       if (!unread.length) continue;
+      const needsCodexMarker = room.mode === "builtin"
+        && room.builtin_agent?.terminal === agent.terminal
+        && detectBuiltinAgentKind(room.builtin_agent.argv) === "codex"
+        && Boolean(room.builtin_agent.session_id)
+        && !room.builtin_agent.resume_id;
       deliveries.push({
         terminal: agent.terminal,
         alias,
         agent,
         fromSeq: cursor,
         toSeq: room.last_seq,
-        prompt: buildChatPrompt(room, unread, alias),
+        prompt: buildChatPrompt(room, unread, alias, needsCodexMarker ? { sessionMarker: codexSessionMarker(room.builtin_agent!.session_id!) } : undefined),
       });
     }
 
@@ -600,8 +713,13 @@ function routeRoomLocked(
       outcomes.push({ room: roomId, alias: spec.alias, state: "failed", seq: plan.room.last_seq, reason: "hc.startTerminal is unavailable" });
     } else {
       try {
+        const launchPlan = buildBuiltinResumePlan(spec.argv, {
+          sessionId: spec.sessionId,
+          resumeId: spec.resumeId,
+          sessionDir: spec.sessionDir,
+        });
         const started = hc.startTerminal({
-          argv: spec.argv,
+          argv: launchPlan.argv,
           cwd: spec.cwd,
           labels: {
             "herdr.chat.builtin": roomId,
@@ -633,6 +751,9 @@ function routeRoomLocked(
           curCfg!.terminal = terminal;
           curCfg!.ready = false;
           curCfg!.failed_seq = null;
+          curCfg!.launched_session_id = launchPlan.passedSessionId;
+          curCfg!.spawned_at = nowIso;
+          if (started.cwd) curCfg!.resolved_cwd = started.cwd;
           delete curCfg!.legacy_terminal;
           clearSpawnFailureNotices(freshRoom);
           freshRoom.members[terminal] = {
@@ -672,13 +793,16 @@ function routeRoomLocked(
             const curCursor = freshRoom.builtin_agent?.last_read_seq ?? spec.cursor;
             const unread = allMessages.filter(m => m.seq > curCursor && m.from_terminal?.toLowerCase() !== self);
             if (unread.length > 0) {
+              const needsCodexMarker = detectBuiltinAgentKind(spec.argv) === "codex"
+                && Boolean(spec.sessionId)
+                && !freshRoom.builtin_agent?.resume_id;
               plan.deliveries.push({
                 terminal,
                 alias: spec.alias,
                 agent: spawnedAgent,
                 fromSeq: curCursor,
                 toSeq: freshRoom.last_seq,
-                prompt: buildChatPrompt(freshRoom, unread, spec.alias),
+                prompt: buildChatPrompt(freshRoom, unread, spec.alias, needsCodexMarker ? { sessionMarker: codexSessionMarker(spec.sessionId) } : undefined),
               });
             }
           } else {
@@ -745,6 +869,37 @@ function routeRoomLocked(
           fresh.builtin_agent.last_read_seq = Math.max(fresh.builtin_agent.last_read_seq ?? 0, item.toSeq);
           fresh.builtin_agent.ready = true;
           fresh.builtin_agent.failed_seq = null;
+          const kind = detectBuiltinAgentKind(fresh.builtin_agent.argv);
+          if ((kind === "claude" || kind === "pi")
+            && fresh.builtin_agent.session_id
+            && fresh.builtin_agent.launched_session_id === fresh.builtin_agent.session_id) {
+            fresh.builtin_agent.resume_id = fresh.builtin_agent.launched_session_id;
+          } else if (kind === "claude" && !fresh.builtin_agent.launched_session_id && !fresh.builtin_agent.resume_id) {
+            const builtinAlias = fresh.builtin_agent.alias || fresh.builtin_agent.argv[0]?.split(/[\\/]/).pop() || "claude";
+            const aliasCollision = Object.values(fresh.members).some(
+              mem => mem.terminal !== fresh.builtin_agent!.terminal && mem.alias.toLowerCase() === builtinAlias.toLowerCase(),
+            );
+            if (!aliasCollision) {
+              const discovered = discoverLegacyClaudeSession({
+                roomId,
+                alias: builtinAlias,
+                roomCreatedAt: fresh.created_at,
+                cwd: fresh.builtin_agent.resolved_cwd || fresh.builtin_agent.cwd || process.cwd(),
+                excludeIds: otherRoomsResumeIds(roomId, home),
+              });
+              if (discovered.kind === "found") fresh.builtin_agent.resume_id = discovered.id;
+            }
+          } else if (kind === "codex" && !fresh.builtin_agent.resume_id && fresh.builtin_agent.session_id) {
+            const discovered = discoverCodexSession({
+              sessionId: fresh.builtin_agent.session_id,
+              roomId,
+              cwd: fresh.builtin_agent.resolved_cwd || fresh.builtin_agent.cwd || process.cwd(),
+              spawnedAt: fresh.builtin_agent.spawned_at,
+              excludeIds: otherRoomsResumeIds(roomId, home),
+              nowMs: now.getTime(),
+            });
+            if (discovered.kind === "found") fresh.builtin_agent.resume_id = discovered.id;
+          }
           clearSpawnFailureNotices(fresh);
         }
         clearMemberFailureNotices(fresh, item.alias, item.toSeq);

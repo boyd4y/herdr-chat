@@ -310,9 +310,17 @@ export function updateRoomConfig(
         nextAgent.ready = false;
         nextAgent.failed_seq = null;
         delete nextAgent.legacy_terminal;
+        delete nextAgent.resume_id;
+        delete nextAgent.launched_session_id;
+        delete nextAgent.spawned_at;
+        delete nextAgent.resolved_cwd;
       } else if (prevAgent) {
         if (prevAgent.ready !== undefined) nextAgent.ready = prevAgent.ready;
         if (prevAgent.failed_seq !== undefined) nextAgent.failed_seq = prevAgent.failed_seq;
+        if (prevAgent.resume_id !== undefined) nextAgent.resume_id = prevAgent.resume_id;
+        if (prevAgent.launched_session_id !== undefined) nextAgent.launched_session_id = prevAgent.launched_session_id;
+        if (prevAgent.spawned_at !== undefined) nextAgent.spawned_at = prevAgent.spawned_at;
+        if (prevAgent.resolved_cwd !== undefined) nextAgent.resolved_cwd = prevAgent.resolved_cwd;
       }
       room.mode = "builtin";
       room.builtin_agent = nextAgent;

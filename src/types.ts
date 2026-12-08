@@ -20,6 +20,14 @@ export interface BuiltinAgentConfig {
   ready?: boolean;
   /** Sequence number at which a boot failure paused automatic respawns until manual retry, config change, or newer message. */
   failed_seq?: number | null;
+  /** Native CLI session ID used to resume this room's built-in agent across pane closes/crashes/restarts. */
+  resume_id?: string | null;
+  /** Session ID that was actually passed to the currently bound CLI launch (`--session-id` / `--resume`); prevents pre-upgrade bare sessions from persisting an uncreated resume_id. */
+  launched_session_id?: string | null;
+  /** ISO timestamp when the current built-in terminal was spawned (used to discover Codex rollout sessions). */
+  spawned_at?: string | null;
+  /** Resolved working directory reported by Core for the spawned built-in terminal. */
+  resolved_cwd?: string | null;
 }
 
 export interface PendingReply {

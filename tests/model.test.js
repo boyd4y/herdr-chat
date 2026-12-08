@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  activeMemberSignals, applyRefreshPage, buildRoomConfigCliArgs, compactAge, filterVisibleAgents, findViewportBottomSeq, formatCommandArgv, isNearBottom, measuredPrependDelta, mergeMessages, sameMessageGroup, scrollPinTop, selectRoomNoticeBanner, selectableKnownAgents, shouldLoadOlder, sliceHistoryPage, unzoomPx, roomStatus, composeMessageWithFiles, roomLastActive, fileBaseName,
+  activeMemberSignals, applyRefreshPage, buildRoomConfigCliArgs, compactAge, filterVisibleAgents, findViewportBottomSeq, formatCommandArgv, isNearBottom, keptBuiltinTerminal, measuredPrependDelta, mergeMessages, sameMessageGroup, scrollPinTop, selectRoomNoticeBanner, selectableKnownAgents, shouldLoadOlder, sliceHistoryPage, unzoomPx, roomStatus, composeMessageWithFiles, roomLastActive, fileBaseName,
   filterMentionCandidates, formatLocalTime, formatMessageMarkdown, enterCandidateFor, enterNewlineEdit, failedDraftDisposition, settledRoomId, isImagePath,
   liveAgentsFromHerdr, liveAgentsFromTerminals,
   memberNoReplyHint, mentionQueryAtCursor, mergeAttachedFiles, preserveLineBreaks, prioritizeRoomMembers, resolveAgentOpenAction, resolveComposerEnter, stepIndex, unreadCount, visibleWindow,
@@ -779,4 +779,10 @@ test("resolveAgentOpenAction uses terminal.peek for pane-less built-in sessions 
     resolveAgentOpenAction("@helper", { room, agents: liveAgents, terminals: rawTerms, panes: [] }),
     { action: "focus", terminal: "t-helper" },
   );
+
+  // keptBuiltinTerminal detects when the current built-in agent has a kept pane.
+  assert.equal(keptBuiltinTerminal(room, []), null);
+  assert.equal(keptBuiltinTerminal(room, [{ terminal: "t-helper" }]), null);
+  assert.equal(keptBuiltinTerminal(room, [{ terminal: "t-pi" }]), "t-pi");
+  assert.equal(keptBuiltinTerminal({ id: "m", mode: "mention", builtin_agent: null }, [{ terminal: "t-pi" }]), null);
 });
