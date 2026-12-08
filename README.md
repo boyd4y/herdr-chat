@@ -140,6 +140,7 @@ herdr-chat tui release-v2
 | `Enter` or `Tab` | Insert highlighted `@agent` token (or send message when picker is closed) |
 | `Shift+Tab` | Move picker selection upward |
 | `Esc` | Dismiss `@mention` picker or close modal dialog |
+| `/clear` | Open Clear confirmation dialog to wipe all messages in the active room |
 | `Alt+↑` / `Alt+↓` | Switch between rooms |
 | `Cmd+V` | Paste clipboard screenshot / image as attachment with thumbnail |
 | `Cmd+Shift+V` | Attach file paths copied from Finder |
@@ -153,7 +154,7 @@ herdr-chat tui release-v2
 | `Alt+↑` / `Alt+↓` (or `Tab` on empty input) | Switch rooms |
 | `PgUp` / `PgDn` | Scroll transcript |
 | `/room <id>` · `/new <id>` · `/delete <id>` | Switch, create, or delete a room |
-| `/agents` · `/resume` · `/quit` | List live agents, resume paused room, or exit |
+| `/clear` · `/agents` · `/resume` · `/quit` | Clear room messages, list live agents, resume paused room, or exit |
 
 ---
 
@@ -168,6 +169,7 @@ herdr-chat room leave <id> <terminal|alias> [--json]
 herdr-chat room archive <id> [--json]
 herdr-chat room unarchive <id> [--json]
 herdr-chat room resume <id> [--json]
+herdr-chat room clear <id> [--json]           # shorthand: herdr-chat clear <id>
 herdr-chat room delete <id> [--json]          # alias: rm
 
 herdr-chat post <room> <message> [--from NAME] [--human] [--no-route] [--json]

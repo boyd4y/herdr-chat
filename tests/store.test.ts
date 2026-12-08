@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  appendMessage, createRoom, deleteRoom, joinRoomMember, leaveRoomMember, listRooms, loadRoom,
+  appendMessage, clearRoom, createRoom, deleteRoom, joinRoomMember, leaveRoomMember, listRooms, loadRoom,
   markHumanRead, parseMentions, readMessages, resumeRoom, setRoomArchived,
 } from "../src/store.ts";
 
@@ -72,4 +72,28 @@ test("consecutive agent-to-agent @mentions trip hop limit and human message rese
   resumeRoom("loop-test", home);
   expect(loadRoom("loop-test", home).paused).toBe(false);
   expect(loadRoom("loop-test", home).hop_count).toBe(0);
+}));
+
+test("clearRoom removes messages, resets counters/notices, keeps pinned members, and drops dynamic members", () => withTempHome(home => {
+  createRoom("clean-me", { title: "Clean Me", maxHops: 1, home });
+  joinRoomMember("clean-me", "t-pin", "pinned-agent", { pinned: true, home });
+  appendMessage("clean-me", { text: "hello", from: "you", fromType: "human", home });
+  appendMessage("clean-me", { text: "@a hop1", from: "dyn", fromType: "agent", fromTerminal: "t-dyn", home });
+  appendMessage("clean-me", { text: "@b hop2", from: "dyn", fromType: "agent", fromTerminal: "t-dyn", home });
+  expect(loadRoom("clean-me", home).paused).toBe(true);
+  expect(readMessages("clean-me", { home })).toHaveLength(3);
+
+  const res = clearRoom("clean-me", home);
+  expect(res.cleared_messages).toBe(3);
+  expect(res.room.last_seq).toBe(0);
+  expect(res.room.human_read_seq).toBe(0);
+  expect(res.room.hop_count).toBe(0);
+  expect(res.room.paused).toBe(false);
+  expect(res.room.notices).toEqual([]);
+  expect(Object.keys(res.room.members)).toEqual(["t-pin"]);
+  expect(res.room.members["t-pin"]?.last_read_seq).toBe(0);
+  expect(readMessages("clean-me", { home })).toEqual([]);
+
+  const fresh = appendMessage("clean-me", { text: "fresh start", from: "you", fromType: "human", home });
+  expect(fresh.message.seq).toBe(1);
 }));

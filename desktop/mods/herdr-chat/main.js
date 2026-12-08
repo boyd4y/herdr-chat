@@ -63,7 +63,8 @@ export default class HerdrChat extends View {
   init(_props, cx) {
     const p = props() ?? {};
     this.closed = false;
-    this.dialogSpec = p.confirmDelete ?? null;
+    this.dialogKind = p.confirmDelete ? "delete" : p.confirmClear ? "clear" : null;
+    this.dialogSpec = p.confirmDelete ?? p.confirmClear ?? null;
     this.dialogOverlay = p.overlay ?? null;
     this.sidebarMode = !this.dialogSpec && Boolean(p.sidebar);
     this.handle = cx.focus_handle();
@@ -309,6 +310,40 @@ export default class HerdrChat extends View {
     });
   }
 
+  openClearDialog(room) {
+    if (!room?.id) return;
+    openOverlay({
+      mod: "herdr-chat",
+      kind: "dialog",
+      width: 400,
+      height: 185,
+      props: {
+        confirmClear: {
+          id: room.id,
+          title: room.title || room.id,
+          messageCount: room.last_seq ?? this.messages.length ?? 0,
+        },
+      },
+    });
+  }
+
+  async confirmClearRoom(cx) {
+    const roomId = this.dialogSpec?.id;
+    if (!roomId || this.busy) return;
+    this.busy = true;
+    this.error = null;
+    cx.notify();
+    try {
+      await runChatCli(["room", "clear", roomId, "--json"]);
+      bumpChatRev();
+      if (this.dialogOverlay) closeOverlay(this.dialogOverlay);
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : String(err);
+      this.busy = false;
+      if (!this.closed) cx.notify();
+    }
+  }
+
   async confirmDeleteRoom(cx) {
     const roomId = this.dialogSpec?.id;
     if (!roomId || this.busy) return;
@@ -394,7 +429,17 @@ export default class HerdrChat extends View {
 
   async sendMessage(cx) {
     const roomId = this.activeRoom?.id ?? shared("herdr-chat.room");
-    const text = composeMessageWithFiles(this.composer?.value() ?? "", this.attachedFiles);
+    const rawDraft = (this.composer?.value() ?? "").trim();
+    if (rawDraft === "/clear" && this.attachedFiles.length === 0 && this.activeRoom) {
+      this.composer.set_value("");
+      this.draft = "";
+      this.mentionHit = null;
+      this.mentionIndex = 0;
+      cx.notify();
+      this.openClearDialog(this.activeRoom);
+      return;
+    }
+    const text = composeMessageWithFiles(rawDraft, this.attachedFiles);
     if (!roomId || !text || this.busy) return;
     this.busy = true;
     this.mentionHit = null;
@@ -458,17 +503,34 @@ export default class HerdrChat extends View {
     return div().size(7).flex_none().rounded(4).bg(color);
   }
 
-  renderDeleteDialog(t) {
+  renderConfirmDialog(t) {
     const spec = this.dialogSpec;
+    const isClear = this.dialogKind === "clear";
     const count = Number(spec?.messageCount) || 0;
     const msgWord = count === 1 ? "1 message" : `${count} messages`;
+    const runConfirm = cx => {
+      cx.spawn(async cx => {
+        if (isClear) await this.confirmClearRoom(cx);
+        else await this.confirmDeleteRoom(cx);
+      });
+    };
+    const title = isClear ? `Clear #${spec.title || spec.id}?` : `Delete #${spec.title || spec.id}?`;
+    const body = isClear
+      ? `This clears ${msgWord} from #${spec.id} and resets its hop counter. The room and running agents will stay open.`
+      : `This permanently removes #${spec.id} and its ${msgWord}. Running agents will not be stopped.`;
+    const confirmLabel = isClear
+      ? (this.busy ? "Clearing…" : "Clear messages")
+      : (this.busy ? "Deleting…" : "Delete room");
+    const confirmBg = isClear ? t.solid : t.blocked;
+    const confirmFg = isClear ? t.solid_foreground : "#ffffff";
+
     return v_flex()
-      .id("chat-delete-dialog")
+      .id(isClear ? "chat-clear-dialog" : "chat-delete-dialog")
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "enter") {
           cx.stop_propagation();
-          cx.spawn(async cx => { await this.confirmDeleteRoom(cx); });
+          runConfirm(cx);
         } else if (e.key === "escape") {
           cx.stop_propagation();
           if (this.dialogOverlay) closeOverlay(this.dialogOverlay);
@@ -484,12 +546,10 @@ export default class HerdrChat extends View {
       .child(h_flex().items_center().gap(8)
         .child(div().size(20).flex_none().rounded(5).bg(roomTint(spec.id))
           .flex().items_center().justify_center().text_size(11).font_bold().text_color("#ffffff").child("#"))
-        .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).truncate()
-          .child(`Delete #${spec.title || spec.id}?`))
+        .child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).truncate().child(title))
         .child(div().text_size(11).text_color(t.dim).child("Esc")))
       .child(v_flex().flex_1().min_h(0).gap(6)
-        .child(div().text_size(12.5).line_height(1.45).text_color(t.muted)
-          .child(`This permanently removes #${spec.id} and its ${msgWord}. Running agents will not be stopped.`))
+        .child(div().text_size(12.5).line_height(1.45).text_color(t.muted).child(body))
         .when(Boolean(this.error), el => el.child(
           div().text_size(11.5).text_color(t.blocked).child(this.error),
         )))
@@ -500,10 +560,10 @@ export default class HerdrChat extends View {
           .on_click(() => { if (this.dialogOverlay) closeOverlay(this.dialogOverlay); })
           .child("Cancel"))
         .child(h_flex().id("chat-dlg-confirm").h(32).px(14).items_center().rounded(8)
-          .border_1().border_color(t.blocked).bg(t.blocked).text_color("#ffffff").font_semibold().cursor_pointer()
+          .border_1().border_color(confirmBg).bg(confirmBg).text_color(confirmFg).font_semibold().cursor_pointer()
           .hover(s => s.opacity(0.88))
-          .on_click((_e, cx) => { cx.spawn(async cx => { await this.confirmDeleteRoom(cx); }); })
-          .child(this.busy ? "Deleting…" : "Delete room")));
+          .on_click((_e, cx) => runConfirm(cx))
+          .child(confirmLabel)));
   }
 
   renderSidebar(t, cx) {
@@ -716,6 +776,14 @@ export default class HerdrChat extends View {
               .on_click((_e, cx) => { cx.spawn(async cx => { await this.ensureDaemon(cx); }); })
               .child("Start daemon"),
           ))
+          .when(this.messages.length > 0, el => el.child(
+            h_flex().id("stage-clear").h(26).px(8).gap(4).rounded(6).bg(t.surface).border_1().border_color(t.border)
+              .items_center().cursor_pointer().text_size(11).text_color(t.muted)
+              .hover(s => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(`Clear messages in #${room.id} (or type /clear)`)
+              .on_click(() => this.openClearDialog(room))
+              .child("Clear"),
+          ))
           .child(h_flex().id("stage-back-work").h(26).px(8).gap(5).rounded(6).bg(t.surface).border_1().border_color(t.border)
             .items_center().cursor_pointer().text_size(11).text_color(t.muted)
             .hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -922,7 +990,7 @@ export default class HerdrChat extends View {
 
   render(cx) {
     const t = theme();
-    if (this.dialogSpec) return this.renderDeleteDialog(t);
+    if (this.dialogSpec) return this.renderConfirmDialog(t);
     return this.sidebarMode ? this.renderSidebar(t, cx) : this.renderStage(t, cx);
   }
 }

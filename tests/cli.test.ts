@@ -30,6 +30,10 @@ test("CLI room create/ls/post/read/archive works end-to-end with isolated HERDR_
     expect(read.messages).toHaveLength(2);
     expect(read.messages[0].text).toBe("Hello @grok and @site");
 
+    const cleared = JSON.parse(run("clear", "general", "--json"));
+    expect(cleared.cleared_messages).toBe(2);
+    expect(JSON.parse(run("read", "general", "--json")).messages).toEqual([]);
+
     const rooms = JSON.parse(run("room", "ls", "--json"));
     expect(rooms).toHaveLength(1);
 

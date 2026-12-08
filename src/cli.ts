@@ -7,7 +7,7 @@ import { realHcClient } from "./hc.ts";
 import { chatHome, daemonLogPath } from "./paths.ts";
 import { deleteRoomDoc, routeRoom, syncRoomDoc, syncRoomsIndexDoc } from "./router.ts";
 import {
-  appendMessage, ChatError, createRoom, deleteRoom, joinRoomMember, leaveRoomMember, listRooms,
+  appendMessage, ChatError, clearRoom, createRoom, deleteRoom, joinRoomMember, leaveRoomMember, listRooms,
   loadRoom, markHumanRead, readMessages, resumeRoom, setRoomArchived,
 } from "./store.ts";
 import { runChatTui } from "./tui.ts";
@@ -15,9 +15,10 @@ import { runChatTui } from "./tui.ts";
 const USAGE = `herdr-chat · Zero-registration group chat for live Herdr Core agents
 
 Usage:
-  herdr-chat room <create|ls|show|join|leave|archive|unarchive|resume|delete> [...]
+  herdr-chat room <create|ls|show|join|leave|archive|unarchive|resume|clear|delete> [...]
   herdr-chat post <room> <message> [--from NAME] [--json]
   herdr-chat read <room> [--since SEQ] [--limit N] [--mark-read] [--json]
+  herdr-chat clear <room> [--json]
   herdr-chat agents [--json]
   herdr-chat daemon <start|stop|status|logs> [--json]
   herdr-chat tui [room]
@@ -77,6 +78,7 @@ async function cmdRoom(args: string[]): Promise<number> {
       "  herdr-chat room archive <id> [--json]\n" +
       "  herdr-chat room unarchive <id> [--json]\n" +
       "  herdr-chat room resume <id> [--json]\n" +
+      "  herdr-chat room clear <id> [--json]\n" +
       "  herdr-chat room delete <id> [--json]   (alias: rm)\n",
     );
     return 0;
@@ -170,6 +172,18 @@ async function cmdRoom(args: string[]): Promise<number> {
       const updated = resumeRoom(id, home);
       await wakeDaemon(home);
       return printOut(p, updated, `Resumed #${id} (hop count reset to 0)`);
+    }
+    case "clear": {
+      const p = parseArgs(rest, []);
+      const id = p.pos[0];
+      if (!id) throw new ChatError("Usage: herdr-chat room clear <id>");
+      const result = clearRoom(id, home);
+      const hc = realHcClient();
+      syncRoomDoc(result.room, hc, home);
+      syncRoomsIndexDoc(hc, home);
+      await wakeDaemon(home);
+      const word = result.cleared_messages === 1 ? "1 message" : `${result.cleared_messages} messages`;
+      return printOut(p, result, `Cleared #${result.room.id} (${word} removed)`);
     }
     case "delete":
     case "rm": {
@@ -316,6 +330,7 @@ async function main(argv: string[]): Promise<number> {
   }
   switch (cmd) {
     case "room": return cmdRoom(rest);
+    case "clear": return cmdRoom(["clear", ...rest]);
     case "post": return cmdPost(rest);
     case "read": return cmdRead(rest);
     case "agents": return cmdAgents(rest);

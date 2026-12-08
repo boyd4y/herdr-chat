@@ -7,9 +7,9 @@ import { daemonStatus, startDaemon, wakeDaemon } from "./daemon.ts";
 import { discoverLiveAgents } from "./discovery.ts";
 import { realHcClient } from "./hc.ts";
 import { chatHome, roomsDir } from "./paths.ts";
-import { deleteRoomDoc, syncRoomsIndexDoc } from "./router.ts";
+import { deleteRoomDoc, syncRoomDoc, syncRoomsIndexDoc } from "./router.ts";
 import {
-  appendMessage, createRoom, deleteRoom, listRooms, markHumanRead, readMessages, resumeRoom,
+  appendMessage, clearRoom, createRoom, deleteRoom, listRooms, markHumanRead, readMessages, resumeRoom,
 } from "./store.ts";
 import type { LiveAgent } from "./types.ts";
 
@@ -89,7 +89,7 @@ export async function runChatTui(initialRoom?: string, home = chatHome()): Promi
   });
   const footer = new TextRenderable(renderer, {
     width: "100%", height: 1, flexShrink: 0, fg: "#606678",
-    content: "Type @ to pick agent (↑↓/Tab) · Enter send · Alt+↑↓ switch room · PgUp/PgDn scroll · /new · /delete · /quit",
+    content: "Type @ to pick agent (↑↓/Tab) · Enter send · Alt+↑↓ switch room · /clear · /new · /delete · /quit",
   });
 
   root.add(header);
@@ -253,6 +253,19 @@ export async function runChatTui(initialRoom?: string, home = chatHome()): Promi
         resumeRoom(activeRoomId, home);
         void wakeDaemon(home);
         statusBanner = `Resumed #${activeRoomId}`;
+      } catch (err) {
+        statusBanner = err instanceof Error ? err.message : String(err);
+      }
+      renderRoom();
+      return;
+    }
+    if (text === "/clear") {
+      try {
+        const res = clearRoom(activeRoomId, home);
+        syncRoomDoc(res.room, hc, home);
+        syncRoomsIndexDoc(hc, home);
+        void wakeDaemon(home);
+        statusBanner = `Cleared #${activeRoomId} (${res.cleared_messages} removed)`;
       } catch (err) {
         statusBanner = err instanceof Error ? err.message : String(err);
       }

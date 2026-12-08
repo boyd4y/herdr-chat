@@ -305,3 +305,39 @@ export function readMessages(
   }
   return items;
 }
+
+/**
+ * Clears all messages in a room and resets transcript/hop/notice state while
+ * preserving the room itself and any explicitly pinned members.
+ */
+export function clearRoom(
+  roomId: string,
+  home = chatHome(),
+): { room: RoomRecord; cleared_messages: number } {
+  const id = assertRoomId(roomId);
+  return withRoomLock(id, () => {
+    const room = loadRoom(id, home);
+    const cleared = room.last_seq;
+    atomicWrite(roomMessagesPath(id, home), "");
+    room.last_seq = 0;
+    room.human_read_seq = 0;
+    room.hop_count = 0;
+    room.paused = false;
+    room.pause_reason = null;
+    room.notices = [];
+    const kept: Record<string, RoomMemberState> = {};
+    for (const [term, member] of Object.entries(room.members ?? {})) {
+      if (!member.pinned) continue;
+      kept[term] = {
+        ...member,
+        last_read_seq: 0,
+        pending_reply: null,
+        last_error: null,
+      };
+    }
+    room.members = kept;
+    room.updated_at = new Date().toISOString();
+    saveRoom(room, home);
+    return { room, cleared_messages: cleared };
+  }, home);
+}
