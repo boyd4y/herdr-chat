@@ -218,6 +218,39 @@ export function filterMentionCandidates(agents, query = "", limit = Infinity) {
   return Number.isFinite(limit) ? out.slice(0, limit) : out;
 }
 
+/**
+ * Puts the agents already in `room` (invited / mentioned before) ahead of the
+ * rest, most recently active first — they are the ones a person reaches for
+ * again. Activity is the latest message each sent or was @mentioned in. Order
+ * inside each group is otherwise kept, so query relevance still applies.
+ * Members are flagged `inRoom: true` (on a copy) for the picker to mark.
+ */
+export function prioritizeRoomMembers(candidates, room, messages = []) {
+  const list = candidates ?? [];
+  const members = Object.values(room?.members ?? {});
+  if (!members.length) return list;
+  const memberTerminals = new Set(members.map(m => m.terminal));
+  const handleToTerminal = new Map();
+  for (const m of members) if (m.alias) handleToTerminal.set(String(m.alias).toLowerCase(), m.terminal);
+  for (const a of list) if (memberTerminals.has(a.terminal)) handleToTerminal.set(String(a.handle).toLowerCase(), a.terminal);
+  const lastSeen = new Map();
+  for (const msg of messages ?? []) {
+    const seq = Number(msg?.seq) || 0;
+    const touched = [];
+    if (msg?.from_terminal) touched.push(msg.from_terminal);
+    for (const h of msg?.mentions ?? []) {
+      const term = handleToTerminal.get(String(h).toLowerCase());
+      if (term) touched.push(term);
+    }
+    for (const term of touched) if (seq >= (lastSeen.get(term) ?? -1)) lastSeen.set(term, seq);
+  }
+  const inRoom = [];
+  const rest = [];
+  list.forEach((a, i) => (memberTerminals.has(a.terminal) ? inRoom : rest).push({ a, i }));
+  inRoom.sort((x, y) => (lastSeen.get(y.a.terminal) ?? -1) - (lastSeen.get(x.a.terminal) ?? -1) || x.i - y.i);
+  return [...inRoom.map(({ a }) => ({ ...a, inRoom: true })), ...rest.map(({ a }) => a)];
+}
+
 export function stepIndex(current, delta, length) {
   if (!length) return 0;
   const safe = Number.isFinite(current) ? current : 0;
@@ -295,19 +328,63 @@ export function activeMemberSignals(room, byTerminal) {
   for (const m of Object.values(room.members)) {
     const live = byTerminal.get(m.terminal);
     if (!live) continue;
-    const pending = Boolean(m.pending_reply);
+    // Working / needs input are this room's only while the agent is still in
+    // the turn this room's delivery started (core counts a turn as it ends, so
+    // that turn keeps the number recorded at delivery). Busy in another room or
+    // a later task is not this room's state, however much is unread here.
+    const owned = deliveryTurnIsCurrent(m.pending_reply, live);
     const hasUnread = (room.last_seq ?? 0) > (m.last_read_seq ?? 0);
-    if (pending && live.status === "working") {
+    if (owned && live.status === "working") {
       signals.push({ kind: "working", alias: m.alias, terminal: m.terminal, agent: live, label: `@${m.alias} is working…` });
-    } else if (pending && live.status === "blocked") {
+    } else if (owned && live.status === "blocked") {
       signals.push({ kind: "blocked", alias: m.alias, terminal: m.terminal, agent: live, label: `@${m.alias} needs input` });
-    } else if (hasUnread && live.status === "working") {
-      signals.push({ kind: "queued", alias: m.alias, terminal: m.terminal, agent: live, label: `@${m.alias} queued (working)` });
-    } else if (hasUnread && live.status === "blocked") {
-      signals.push({ kind: "blocked", alias: m.alias, terminal: m.terminal, agent: live, label: `@${m.alias} needs input` });
+    } else if (hasUnread && (live.status === "working" || live.status === "blocked")) {
+      signals.push({ kind: "queued", alias: m.alias, terminal: m.terminal, agent: live, label: `@${m.alias} queued (busy)` });
     }
   }
   return signals;
+}
+
+/**
+ * Whether a live agent is still in the turn a room delivery started. Without
+ * turn numbers on either side, a pending delivery is taken as current.
+ */
+export function deliveryTurnIsCurrent(pending, live) {
+  if (!pending || !live) return false;
+  if (typeof pending.turn === "number" && typeof live.turn === "number") return live.turn === pending.turn;
+  return true;
+}
+
+/**
+ * One status for a room row, in the Agents list's vocabulary: "blocked" when a
+ * member it woke needs input, "working" while one is on its reply, "done" when
+ * there is something new to read, otherwise "idle". `byTerminal` maps live
+ * terminals to agents; `unread` is the human's unread count.
+ */
+export function roomStatus(room, byTerminal, unread = 0) {
+  const signals = activeMemberSignals(room, byTerminal ?? new Map());
+  if (signals.some(s => s.kind === "blocked")) return "blocked";
+  if (signals.some(s => s.kind === "working")) return "working";
+  if (unread > 0) return "done";
+  return "idle";
+}
+
+/** Herdr's compact age, as the Agents list shows it: <1m, 10m, 2h, 1d. */
+export function compactAge(ms) {
+  if (!Number.isFinite(ms)) return "";
+  const m = Math.floor(Math.max(0, ms) / 60000);
+  if (m < 1) return "<1m";
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
+}
+
+/** When a room last had a message (falls back for rooms that predate the field); NaN if unknown. */
+export function roomLastActive(room) {
+  // The store backfills last_message_at (null for an empty room); renames and
+  // deliveries move updated_at, so it is only a last resort for raw records.
+  if (room && room.last_message_at !== undefined) return Date.parse(room.last_message_at || room.created_at || "");
+  return Date.parse(room?.updated_at || room?.created_at || "");
 }
 
 export function unreadCount(room) {
@@ -329,12 +406,145 @@ export function mentionQueryAtCursor(text, caretOffset) {
   return { query: query.toLowerCase(), range: { start, end: caretOffset } };
 }
 
+/**
+ * When `next` is `prev` with one span (possibly empty — a plain caret, or a
+ * selection) replaced by a single "\n" ending at `caret` (UTF-16 offset after
+ * the edit), returns that original span `{ start, end }` in `prev`; else null.
+ * The multi-line composer inserts such a newline on every Enter, which a plain
+ * Enter (send / pick mention) must undo — restoring the selection it replaced.
+ */
+export function enterNewlineEdit(prev, next, caret) {
+  if (typeof prev !== "string" || typeof next !== "string" || typeof caret !== "number") return null;
+  if (caret < 1 || caret > next.length || next[caret - 1] !== "\n") return null;
+  const prefix = next.slice(0, caret - 1);
+  const suffix = next.slice(caret);
+  if (prefix.length + suffix.length > prev.length) return null;
+  if (!prev.startsWith(prefix) || !prev.endsWith(suffix)) return null;
+  return { start: prefix.length, end: prev.length - suffix.length };
+}
+
+/**
+ * Called on every composer `change`: when the edit is the shape an Enter makes
+ * (caret or selection replaced by one "\n"), returns the snapshot a following
+ * plain-Enter `submit` rolls back to; otherwise null. `picker` carries the
+ * @mention state ({ hit, index }) as it was before the edit.
+ */
+export function enterCandidateFor(prevContent, value, sel, picker = {}) {
+  if (!prevContent || !sel || sel.start !== sel.end) return null;
+  const span = enterNewlineEdit(prevContent.text, value, sel.end);
+  return span ? { content: prevContent, after: value, span, hit: picker.hit ?? null, index: picker.index ?? 0 } : null;
+}
+
+/**
+ * Called synchronously on `submit` (the host emits it right after the Enter's
+ * own `change`). Returns the state to restore for a plain Enter whose newline
+ * is still the latest edit; null for Shift+Enter or when anything else changed.
+ */
+export function resolveComposerEnter(candidate, value, shift) {
+  if (shift || !candidate || candidate.after !== value) return null;
+  return { content: candidate.content, span: candidate.span, hit: candidate.hit, index: candidate.index };
+}
+
+/**
+ * What to do with a draft whose post failed. Put it straight back only when the
+ * person is still in the room it was for and the composer (text and
+ * attachments) is empty; otherwise keep it, whole, as that room's unsent
+ * message so nothing is lost, merged into a newer draft, or sent elsewhere.
+ */
+export function failedDraftDisposition(current, failed) {
+  const sameRoom = Boolean(failed?.roomId) && current?.roomId === failed.roomId;
+  // Any character counts — a lone newline typed meanwhile is a draft too.
+  const empty = String(current?.text ?? "").length === 0 && !(current?.files?.length > 0);
+  return sameRoom && empty ? "restore" : "keep";
+}
+
+/**
+ * The room the composer belongs to right now: the loaded room, but only once
+ * it is also the selected one and nothing is loading. Mid-switch (a click has
+ * changed the selection, the new room's read is still out) it is null, so
+ * nothing is restored into — or sent from — a room the person is leaving.
+ */
+export function settledRoomId(activeRoomId, selectedRoomId, loadingRoomId) {
+  if (!activeRoomId || activeRoomId !== selectedRoomId) return null;
+  if (loadingRoomId && loadingRoomId !== activeRoomId) return null;
+  return activeRoomId;
+}
+
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const INDENTED_CODE_RE = /^(?: {4}|\t)/;
+const QUOTE_MARKER_RE = /^ {0,3}> ?/;
+
+/** Strips up to `max` block-quote markers; returns how many and the rest. */
+function stripQuotes(line, max = Infinity) {
+  let depth = 0;
+  let rest = line;
+  while (depth < max) {
+    const m = QUOTE_MARKER_RE.exec(rest);
+    if (!m) break;
+    rest = rest.slice(m[0].length);
+    depth++;
+  }
+  return { depth, rest };
+}
+
+/**
+ * Markdown folds single newlines into spaces; chat text should keep the lines
+ * the author typed. Adds a hard break between two adjacent prose lines only,
+ * never touching fenced (``` / ~~~) or indented code, so copied commands —
+ * including backslash continuations — stay byte-identical.
+ */
+export function preserveLineBreaks(md) {
+  const lines = String(md ?? "").split("\n");
+  const prose = new Array(lines.length).fill(false);
+  let fence = null;
+  let prevBlank = true;
+  let inIndented = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (fence) {
+      // Inside a fence only the quote level it opened at is markup; deeper
+      // ">" are literal code. Fewer markers than that means the quote ended.
+      const { depth, rest } = stripQuotes(lines[i], fence.depth);
+      if (depth === fence.depth) {
+        const close = FENCE_RE.exec(rest);
+        if (close && close[1][0] === fence.marker[0] && close[1].length >= fence.marker.length && !close[2].trim()) fence = null;
+        prevBlank = false;
+        continue;
+      }
+      fence = null;
+    }
+    // Block quotes can hold any block, code included: classify what is inside.
+    const { depth, rest: line } = stripQuotes(lines[i]);
+    const marker = FENCE_RE.exec(line);
+    if (marker && !(marker[1][0] === "`" && marker[2].includes("`"))) {
+      fence = { marker: marker[1], depth };
+      inIndented = false;
+      prevBlank = false;
+      continue;
+    }
+    if (!line.trim()) {
+      prevBlank = true;
+      continue;
+    }
+    if (INDENTED_CODE_RE.test(line) && (prevBlank || inIndented)) {
+      inIndented = true;
+      prevBlank = false;
+      continue;
+    }
+    inIndented = false;
+    prevBlank = false;
+    prose[i] = true;
+  }
+  return lines
+    .map((line, i) => (prose[i] && prose[i + 1] && !/ {2}$|\\$/.test(line) ? `${line}  ` : line))
+    .join("\n");
+}
+
 /** Formats @mentions inside message text as clickable mention:// links for TextView.markdown. */
 export function formatMessageMarkdown(text) {
-  return String(text ?? "").replace(
+  return preserveLineBreaks(String(text ?? "").replace(
     /(^|[^A-Za-z0-9_])@([A-Za-z0-9][A-Za-z0-9._/-]{0,47})/g,
     (_full, prefix, handle) => `${prefix}[@${handle}](mention://${handle.toLowerCase()})`,
-  );
+  ));
 }
 
 /** Read-only status hint if a live terminal finished a turn after delivery without posting back. */

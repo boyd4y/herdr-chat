@@ -4,19 +4,22 @@
 // - default: Refined, keyboard-first full-stage Group Chat canvas.
 
 import { View, div, image, svg } from "gpui-kit";
-import { Input, InputState, ScrollHandle, Scrollbar, TextView, h_flex, v_flex } from "gpui-base";
+import { Input, InputState, ScrollHandle, Scrollbar, TextView, Textarea, TextareaState, h_flex, v_flex } from "gpui-base";
 import {
   agents as herdrAgents, checking, closeOverlay, exec, focused, layout, openOverlay,
-  panes, pickFiles, props, run, setShared, shared, spaces, terminals, theme, watchFolder,
+  panes, pickFiles, props, run, setShared, shared, spaces, terminals, theme, watchFolder, window,
 } from "herdr";
 import {
-  activeMemberSignals, chatArgv, composeMessageWithFiles, fileBaseName,
-  filterMentionCandidates, formatLocalTime, formatMessageMarkdown, isImagePath,
+  activeMemberSignals, chatArgv, compactAge, composeMessageWithFiles, fileBaseName,
+  filterMentionCandidates, formatLocalTime, enterCandidateFor, failedDraftDisposition, formatMessageMarkdown, settledRoomId, isImagePath,
   liveAgentsFromHerdr, memberNoReplyHint, mentionQueryAtCursor,
-  mergeAttachedFiles, stepIndex, unreadCount,
+  mergeAttachedFiles, prioritizeRoomMembers, resolveComposerEnter, roomLastActive, roomStatus, stepIndex, unreadCount,
 } from "./model.js";
 
 const STAGE_STACK = "stage";
+const PICKER_CONTEXT = "HerdrChatPicker";
+const PICKER_EMPTY_CONTEXT = "HerdrChatPickerEmpty";
+const PICKER_ACTION = "herdr_chat_";
 const CHAT_CHILD = "chat-stage";
 const WORK_CHILD = "work-stage";
 const ICON = name => `mods/workspace-chrome/${name}.svg`;
@@ -39,6 +42,12 @@ function findNode(node, id) {
 
 function isChatActive() {
   return findNode(layout(), STAGE_STACK)?.active === CHAT_CHILD;
+}
+
+/** The chat stage is what the person is looking at: shown, window visible and focused. */
+function isChatInView() {
+  const w = window();
+  return isChatActive() && Boolean(w?.visible) && Boolean(w?.active);
 }
 
 function bumpChatRev() {
@@ -66,7 +75,10 @@ export default class HerdrChat extends View {
     this.dialogKind = p.confirmDelete ? "delete" : p.confirmClear ? "clear" : null;
     this.dialogSpec = p.confirmDelete ?? p.confirmClear ?? null;
     this.dialogOverlay = p.overlay ?? null;
-    this.sidebarMode = !this.dialogSpec && Boolean(p.sidebar);
+    // Right-click menu on a sidebar room and its rename prompt (Herdr's space style).
+    this.menuSpec = p.roomMenu ?? null;
+    this.renameSpec = p.renameRoom ?? null;
+    this.sidebarMode = !this.dialogSpec && !this.menuSpec && !this.renameSpec && Boolean(p.sidebar);
     this.handle = cx.focus_handle();
     this.rooms = [];
     this.messages = [];
@@ -93,8 +105,24 @@ export default class HerdrChat extends View {
       this.handle.focus();
       return;
     }
+    if (this.menuSpec) {
+      this.menuAt = 0;
+      this.handle.focus();
+      return;
+    }
+    if (this.renameSpec) {
+      const current = this.renameSpec.title || this.renameSpec.id;
+      this.renameInput = InputState.new({ value: current });
+      this.renameInput.set_selected_range({ start: 0, end: current.length });
+      this.renameInput.on("submit", (_e, cx) => { cx.spawn(async cx => { await this.submitRename(cx); }); });
+      this.renameInput.focus();
+      cx.timer.after(300, () => this.renameInput?.focus());
+      return;
+    }
 
     if (this.sidebarMode) {
+      // Keeps the "last active" ages (10m, 2h, 1d) current.
+      cx.timer.every(30000, cx => { if (!this.closed && window()?.visible !== false) cx.notify(); });
       this.newRoomInput = InputState.new({ placeholder: "room-name…" });
       this.newRoomInput.on("submit", (_e, cx) => {
         cx.spawn(async cx => { await this.submitNewRoom(cx); });
@@ -102,16 +130,36 @@ export default class HerdrChat extends View {
     } else {
       this.scroll = ScrollHandle.new();
       this.pickerScroll = ScrollHandle.new();
-      this.composer = InputState.new({ placeholder: "Message room… type @ to mention a live agent" });
+      // Multi-line composer: Enter sends (or picks the highlighted @mention),
+      // Shift+Enter keeps the newline the textarea inserts.
+      this.composer = TextareaState.new({ placeholder: "Message room… type @ to mention a live agent · Shift+Enter for newline", rows: 1 });
+      this.composer.set_auto_grow(1, 8);
+      // A textarea owns ↑↓/Tab/Escape itself, so the root's on_key_down never
+      // hears them. While the @mention picker is open the stage root declares
+      // the PICKER_CONTEXT key context; these bindings (more recent than the
+      // textarea's own, at the same depth) turn the keys into picker actions.
+      cx.bind_keys([
+        ["up", "picker_prev"], ["ctrl-p", "picker_prev"], ["ctrl-k", "picker_prev"], ["shift-tab", "picker_prev"],
+        ["down", "picker_next"], ["ctrl-n", "picker_next"], ["ctrl-j", "picker_next"],
+        ["tab", "picker_accept"], ["escape", "picker_close"],
+      ].map(([keystroke, action]) => ({ keystroke, action: `${PICKER_ACTION}${action}`, context: `${PICKER_CONTEXT} > Input` }))
+        // An open picker with no matches still shows; Escape must close it.
+        .concat([{ keystroke: "escape", action: `${PICKER_ACTION}picker_close`, context: `${PICKER_EMPTY_CONTEXT} > Input` }]));
+      this.composerSnap = this.composer.content();
+      this.enterCandidate = null;
+      this.unsentDrafts = new Map();
       this.composer.on("change", (_e, cx) => {
-        this.draft = this.composer.value();
+        const prevContent = this.composerSnap;
+        const value = this.composer.value();
         const sel = this.composer.selected_range();
-        const nextHit = mentionQueryAtCursor(this.draft, sel.end);
-        if (!nextHit || nextHit.query !== this.mentionHit?.query) {
-          this.mentionIndex = 0;
-          if (nextHit) this.pickerScroll?.scroll_to_item(0);
-        }
-        this.mentionHit = nextHit;
+        this.composerSnap = this.composer.content();
+        this.draft = value;
+        // The textarea replaces the selection (or caret) with "\n" on Enter and
+        // then emits `submit`. Any edit of that shape — a pasted lone newline
+        // too — is remembered with the state it replaced, but processed as an
+        // ordinary edit; only a following plain-Enter `submit` rolls it back.
+        this.enterCandidate = enterCandidateFor(prevContent, value, sel, { hit: this.mentionHit, index: this.mentionIndex });
+        this.syncMentionHit();
         cx.notify();
       });
       this.composer.on("focus", (_e, cx) => { this.composerFocused = true; cx.notify(); });
@@ -119,17 +167,10 @@ export default class HerdrChat extends View {
       this.composer.on("paste_other", (_e, cx) => {
         cx.spawn(async cx => { await this.attachFromClipboard(cx); });
       });
-      this.composer.on("submit", (_e, cx) => {
-        const candidates = this.currentCandidates();
-        if (this.mentionHit && candidates.length > 0) {
-          const picked = candidates[Math.min(this.mentionIndex, candidates.length - 1)];
-          if (picked) {
-            this.insertMention(picked, cx);
-            return;
-          }
-        }
-        cx.spawn(async cx => { await this.sendMessage(cx); });
-      });
+      // The host delivers the Enter's `change` (newline inserted) before
+      // `submit` (verified on the real host), so the snapshot is consumed here,
+      // synchronously, before any later keystroke can touch the draft.
+      this.composer.on("submit", (e, cx) => { this.handleComposerEnter(Boolean(e?.shift), cx); });
     }
 
     if (!checking()) {
@@ -152,9 +193,34 @@ export default class HerdrChat extends View {
     return liveAgentsFromHerdr(terminals(), herdrAgents(), spaces(), panes());
   }
 
+  pickerStep(delta, cx) {
+    const candidates = this.currentCandidates();
+    if (!candidates.length) return;
+    this.mentionIndex = stepIndex(this.mentionIndex, delta, candidates.length);
+    this.pickerScroll?.scroll_to_item(this.mentionIndex);
+    cx.notify();
+  }
+
+  pickerAccept(cx) {
+    const candidates = this.currentCandidates();
+    const picked = candidates[Math.min(this.mentionIndex, candidates.length - 1)];
+    if (picked) this.insertMention(picked, cx);
+  }
+
+  pickerClose(cx) {
+    this.mentionHit = null;
+    this.mentionIndex = 0;
+    cx.notify();
+  }
+
   currentCandidates() {
     if (!this.mentionHit) return [];
-    return filterMentionCandidates(this.liveAgents(), this.mentionHit.query);
+    return this.rankCandidates(this.liveAgents(), this.mentionHit.query);
+  }
+
+  /** Mention candidates for `query`, with this room's members first. */
+  rankCandidates(agents, query) {
+    return prioritizeRoomMembers(filterMentionCandidates(agents, query), this.activeRoom, this.messages);
   }
 
   async bootstrap(cx) {
@@ -260,8 +326,17 @@ export default class HerdrChat extends View {
       if (!this.sidebarMode && currentId) {
         const prevRoomId = this.activeRoom?.id ?? null;
         this.loadingRoomId = currentId;
-        const readArgs = ["read", currentId, "--limit", "80", "--json", ...(isChatActive() ? ["--mark-read"] : [])];
+        // Only what is actually on screen counts as read (not a minimised or
+        // background window); renderStage catches up when it is seen again.
+        const markRead = isChatInView();
+        const readArgs = ["read", currentId, "--limit", "80", "--json", ...(markRead ? ["--mark-read"] : [])];
         const data = JSON.parse(await runChatCli(readArgs));
+        // read returns the room as loaded, before --mark-read wrote it: reflect it,
+        // and let the sidebar's persisted unread dots catch up.
+        if (markRead && data.room && unreadCount(data.room) > 0) {
+          data.room.human_read_seq = data.room.last_seq;
+          bumpChatRev();
+        }
         this.activeRoom = data.room;
         const prevCount = this.messages.length;
         this.messages = data.messages ?? [];
@@ -291,6 +366,107 @@ export default class HerdrChat extends View {
     run("layout.select", { stack: STAGE_STACK, child: CHAT_CHILD });
     cx.notify();
     cx.spawn(async cx => { await this.refresh(cx); });
+  }
+
+  openRoomMenu(room) {
+    if (!room?.id) return;
+    // A popup opens at the pointer and is as tall as its items; height is only the most.
+    openOverlay({
+      mod: "herdr-chat",
+      kind: "popup",
+      width: 200,
+      height: 140,
+      props: { roomMenu: { id: room.id, title: room.title || room.id, messageCount: room.last_seq ?? 0 } },
+    });
+  }
+
+  roomMenuItems() {
+    return [
+      { label: "Rename", icon: "square-pen", run: spec => this.openRenameDialog(spec) },
+      { label: "Clear messages", icon: "minus", run: spec => this.openClearDialog(spec) },
+      { label: "Close", icon: "x", separator: true, run: spec => this.openDeleteDialog(spec) },
+    ];
+  }
+
+  chooseRoomMenu(i) {
+    const item = this.roomMenuItems()[i];
+    if (!item) return;
+    const spec = { ...this.menuSpec, last_seq: this.menuSpec.messageCount };
+    closeOverlay(this.dialogOverlay);
+    item.run(spec);
+  }
+
+  openRenameDialog(room) {
+    if (!room?.id) return;
+    openOverlay({
+      mod: "herdr-chat",
+      kind: "dialog",
+      width: 380,
+      height: 150,
+      props: { renameRoom: { id: room.id, title: room.title || room.id } },
+    });
+  }
+
+  async submitRename(cx) {
+    const spec = this.renameSpec;
+    const title = (this.renameInput?.value() ?? "").replace(/\s+/g, " ").trim();
+    if (!spec?.id || this.busy) return;
+    if (!title || title === (spec.title || spec.id)) {
+      closeOverlay(this.dialogOverlay);
+      return;
+    }
+    this.busy = true;
+    this.error = null;
+    cx.notify();
+    try {
+      await runChatCli(["room", "rename", spec.id, "--json", "--", title]);
+      bumpChatRev();
+      closeOverlay(this.dialogOverlay);
+    } catch (err) {
+      this.error = err instanceof Error ? err.message : String(err);
+      this.busy = false;
+      if (!this.closed) cx.notify();
+    }
+  }
+
+  renderRoomMenu(t) {
+    const items = this.roomMenuItems();
+    return v_flex().id("chat-room-menu").track_focus(this.handle).w_full().min_h(0).p(5).bg(t.popover).text_size(12.8)
+      .on_key_down((e, cx) => {
+        if (e.key === "down") this.menuAt = (this.menuAt + 1) % items.length;
+        else if (e.key === "up") this.menuAt = (this.menuAt + items.length - 1) % items.length;
+        else if (e.key === "enter") this.chooseRoomMenu(this.menuAt);
+        else if (e.key === "escape") closeOverlay(this.dialogOverlay);
+        else return;
+        cx.notify();
+      })
+      .children(items.map((item, i) =>
+        v_flex()
+          .when(Boolean(item.separator), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
+          .child(h_flex().id(`chat-mi-${i}`).h(31).px(8).gap(9).rounded(7).items_center().text_color(t.foreground)
+            .when(i === this.menuAt, el => el.bg(t.selected))
+            .hover(s => s.bg(t.hover))
+            .on_click(() => this.chooseRoomMenu(i))
+            .child(svg(ICON(item.icon)).size(14).flex_none().text_color(t.muted))
+            .child(div().flex_1().child(item.label))),
+      ));
+  }
+
+  renderRenameDialog(t) {
+    const spec = this.renameSpec;
+    return v_flex().id("chat-rename-dialog").size_full().min_h(0).p(16).gap(12).rounded(8).bg(t.popover).text_size(13)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") { cx.stop_propagation(); closeOverlay(this.dialogOverlay); }
+      })
+      .child(h_flex().items_center().gap(8)
+        .child(div().size(20).flex_none().rounded(5).bg(roomTint(spec.id))
+          .flex().items_center().justify_center().text_size(11).font_bold().text_color("#ffffff").child("#"))
+        .child(div().flex_1().text_size(14).font_semibold().text_color(t.foreground).truncate().child("Rename room"))
+        .child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(Input.new(this.renameInput).w_full().h(30).px(8).rounded(6)
+        .bg(t.background).border_1().border_color(t.accent).text_size(13).text_color(t.foreground))
+      .child(div().text_size(11).text_color(this.error ? t.blocked : t.dim)
+        .child(this.error || (this.busy ? "Renaming…" : `Enter to save · the room id #${spec.id} stays the same`)));
   }
 
   openDeleteDialog(room) {
@@ -409,6 +585,47 @@ export default class HerdrChat extends View {
     }
   }
 
+  handleComposerEnter(shift, cx) {
+    const candidate = this.enterCandidate;
+    this.enterCandidate = null;
+    const rollback = resolveComposerEnter(candidate, this.composer.value(), shift);
+    if (rollback) {
+      // Plain Enter: undo its newline, restoring the full draft, tokens and the
+      // selection it replaced, then act on the state the user saw.
+      this.composer.set_value(rollback.content);
+      this.composer.set_selected_range(rollback.span);
+      this.composerSnap = rollback.content;
+      this.mentionHit = rollback.hit;
+      this.mentionIndex = rollback.index;
+    }
+    this.draft = this.composer.value();
+    if (shift) {
+      // Shift+Enter: keep the newline the textarea put in place of the selection.
+      this.syncMentionHit();
+      cx.notify();
+      return;
+    }
+    const candidates = this.currentCandidates();
+    if (this.mentionHit && candidates.length > 0) {
+      const picked = candidates[Math.min(this.mentionIndex, candidates.length - 1)];
+      if (picked) {
+        this.insertMention(picked, cx);
+        return;
+      }
+    }
+    this.submitDraft(cx);
+  }
+
+  syncMentionHit() {
+    if (!this.composer) return;
+    const nextHit = mentionQueryAtCursor(this.draft, this.composer.selected_range().end);
+    if (!nextHit || nextHit.query !== this.mentionHit?.query) {
+      this.mentionIndex = 0;
+      if (nextHit) this.pickerScroll?.scroll_to_item(0);
+    }
+    this.mentionHit = nextHit;
+  }
+
   insertMention(agent, cx) {
     if (!this.composer) return;
     const token = { id: agent.terminal, text: `@${agent.handle} `, label: `@${agent.handle}` };
@@ -427,9 +644,24 @@ export default class HerdrChat extends View {
     cx.notify();
   }
 
-  async sendMessage(cx) {
-    const roomId = this.activeRoom?.id ?? shared("herdr-chat.room");
-    const rawDraft = (this.composer?.value() ?? "").trim();
+  /**
+   * Takes the draft synchronously — text, tokens and attachments fixed at this
+   * moment — and clears the composer so anything typed while the post is in
+   * flight is a new draft, then posts in the background.
+   */
+  submitDraft(cx) {
+    const payload = this.takeDraft(cx);
+    if (payload) cx.spawn(async cx => { await this.postDraft(cx, payload); });
+  }
+
+  takeDraft(cx) {
+    if (!this.composer || this.busy) return null;
+    // Never act while a room switch is in flight — no send, no /clear of the
+    // room being left: the draft stays put.
+    const roomId = this.composerRoomId();
+    if (!roomId) return null;
+    const content = this.composer.content();
+    const rawDraft = content.text.trim();
     if (rawDraft === "/clear" && this.attachedFiles.length === 0 && this.activeRoom) {
       this.composer.set_value("");
       this.draft = "";
@@ -437,27 +669,85 @@ export default class HerdrChat extends View {
       this.mentionIndex = 0;
       cx.notify();
       this.openClearDialog(this.activeRoom);
-      return;
+      return null;
     }
-    const text = composeMessageWithFiles(rawDraft, this.attachedFiles);
-    if (!roomId || !text || this.busy) return;
+    const files = this.attachedFiles.slice();
+    const text = composeMessageWithFiles(rawDraft, files);
+    if (!roomId || !text) return null;
     this.busy = true;
+    this.composer.set_value("");
+    this.composerSnap = this.composer.content();
+    this.enterCandidate = null;
+    this.draft = "";
+    this.attachedFiles = [];
     this.mentionHit = null;
     this.mentionIndex = 0;
     this.composerHint = null;
     this.error = null;
     cx.notify();
+    return { roomId, text, content, files };
+  }
+
+  /** See settledRoomId: null while a room switch is in flight. */
+  composerRoomId() {
+    return settledRoomId(this.activeRoom?.id ?? null, shared("herdr-chat.room"), this.loadingRoomId);
+  }
+
+  restoreDraft(payload) {
+    this.composer.set_value(payload.content);
+    this.composerSnap = this.composer.content();
+    this.enterCandidate = null;
+    this.draft = this.composer.value();
+    this.attachedFiles = payload.files.slice();
+  }
+
+  keepUnsent(payload) {
+    const list = this.unsentDrafts.get(payload.roomId) ?? [];
+    this.unsentDrafts.set(payload.roomId, [...list, payload]);
+  }
+
+  /** Brings back this room's latest unsent message, if the composer is empty. */
+  restoreUnsent(roomId, cx) {
+    const list = this.unsentDrafts.get(roomId) ?? [];
+    const payload = list[list.length - 1];
+    if (!payload || !this.composer) return;
+    const current = { roomId: this.composerRoomId(), text: this.composer.value(), files: this.attachedFiles };
+    if (failedDraftDisposition(current, payload) !== "restore") {
+      this.composerHint = "Clear the composer (text and files) to restore the unsent message.";
+      cx.notify();
+      return;
+    }
+    this.restoreDraft(payload);
+    this.dropUnsent(roomId, payload);
+    this.composerHint = null;
+    this.composer.focus();
+    cx.notify();
+  }
+
+  dropUnsent(roomId, payload) {
+    const list = (this.unsentDrafts.get(roomId) ?? []).filter(p => p !== payload);
+    if (list.length) this.unsentDrafts.set(roomId, list);
+    else this.unsentDrafts.delete(roomId);
+  }
+
+  async postDraft(cx, payload) {
     try {
-      await runChatCli(["post", "--human", "--json", "--", roomId, text]);
-      this.composer.set_value("");
-      this.draft = "";
-      this.attachedFiles = [];
+      await runChatCli(["post", "--human", "--json", "--", payload.roomId, payload.text]);
       this.daemonOffline = false;
       bumpChatRev();
       await this.refresh(cx);
-      this.composer.focus();
+      this.composer?.focus();
     } catch (err) {
       this.error = err instanceof Error ? err.message : String(err);
+      // The failed message stays one record (room, text + tokens, files): put
+      // back only into its own, still-empty room composer; otherwise keep it
+      // as that room's unsent message, restorable from a banner there.
+      const current = { roomId: this.composerRoomId(), text: this.composer?.value() ?? "", files: this.attachedFiles };
+      if (this.composer && failedDraftDisposition(current, payload) === "restore") {
+        this.restoreDraft(payload);
+      } else {
+        this.keepUnsent(payload);
+      }
     } finally {
       this.busy = false;
       if (!this.closed) cx.notify();
@@ -495,6 +785,17 @@ export default class HerdrChat extends View {
     return div().size(size).flex_none().rounded(4).bg(t.raised)
       .flex().items_center().justify_center().text_size(9.5).font_bold().text_color(t.accent)
       .child(String(agent?.handle || "?").slice(0, 1).toUpperCase());
+  }
+
+  /** The Agents list's status mark: spinner, "Needs you", a done dot, an idle ring. */
+  roomStatusMark(status, t) {
+    if (status === "working") return svg(ICON("spinner")).size(12).mx(1).flex_none().text_color(t.working).spin(900);
+    if (status === "blocked") {
+      return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked)
+        .flex().items_center().child("Needs you");
+    }
+    if (status === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
+    return div().size(7).mx(3).flex_none().rounded(4).bg(t.done);
   }
 
   statusGlyph(status, t) {
@@ -583,6 +884,8 @@ export default class HerdrChat extends View {
 
     const activeId = shared("herdr-chat.room");
     const showingChat = isChatActive();
+    const now = Date.now();
+    const byTerminal = new Map(this.liveAgents().map(a => [a.terminal, a]));
 
     return v_flex().id("chat-sidebar").track_focus(this.handle).size_full().min_h(0).bg(t.chrome).text_size(13)
       .on_key_down((e, cx) => {
@@ -623,25 +926,29 @@ export default class HerdrChat extends View {
           div().px(8).py(4).text_size(11.5).text_color(t.dim).child("No rooms yet"),
         ))
         .children(this.rooms.map(room => {
+          // Mirrors Herdr's Agents rows: name (muted when nothing new), a compact
+          // last-active age, a dot for unread; right-click for Rename / Close.
           const selected = showingChat && room.id === activeId;
           const unread = unreadCount(room);
-          return h_flex().id(`chat-room-${room.id}`).h(30).px(8).gap(9).rounded(6).items_center().cursor_pointer()
-            .bg(selected ? t.selected : t.chrome)
-            .hover(s => s.bg(selected ? t.selected : t.hover))
+          const age = compactAge(now - roomLastActive(room));
+          return h_flex().id(`chat-room-${room.id}`).h(30).px(8).gap(9).flex_none().rounded(8).items_center().cursor_pointer()
+            .when(selected, el => el.bg(t.selected))
+            .hover(s => s.bg(t.hover))
+            .tooltip(unread > 0 ? `${room.title || room.id} · ${unread} unread` : (room.title || room.id))
             .on_click((_e, cx) => this.openRoom(room.id, cx))
+            .on_mouse_down("right", () => this.openRoomMenu(room))
             .child(div().size(18).flex_none().rounded(5).bg(roomTint(room.id))
               .flex().items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child("#"))
-            .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(room.title || room.id))
-            .when(room.paused, r => r.child(div().text_size(10).text_color(t.blocked).child("paused")))
-            .when(unread > 0 && !selected, r => r.child(
-              div().px(5).h(16).rounded(8).bg(t.accent).flex().items_center()
-                .text_size(10).font_semibold().text_color("#ffffff").child(String(unread)),
+            .child(div().flex_1().min_w(0).truncate()
+              .text_color(selected || unread > 0 ? t.foreground : t.muted)
+              .when(unread > 0, el => el.font_medium())
+              .child(room.title || room.id))
+            .when(room.paused, r => r.child(
+              div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked)
+                .flex().items_center().child("Paused"),
             ))
-            .child(div().id(`chat-del-${room.id}`).size(20).flex_none().rounded(5).flex().items_center().justify_center()
-              .opacity(selected ? 0.65 : 0.35).text_color(t.dim).hover(s => s.opacity(1).bg(t.raised).text_color(t.blocked))
-              .tooltip(`Delete #${room.id}`)
-              .on_click((_e, cx) => { cx.stop_propagation(); this.openDeleteDialog(room); })
-              .child(svg(ICON("x")).size(11)));
+            .when(Boolean(age), r => r.child(div().flex_none().text_size(11).text_color(t.dim).child(age)))
+            .child(this.roomStatusMark(roomStatus(room, byTerminal, unread), t));
         })));
   }
 
@@ -653,10 +960,17 @@ export default class HerdrChat extends View {
       this.loadingRoomId = selectedId;
       cx.spawn(async cx => { await this.refresh(cx); });
     }
+    // Back in view with unread messages in the shown room: confirm them now.
+    if (this.activeRoom && unreadCount(this.activeRoom) > 0 && !this.markingRead && !this.loadingRoomId && isChatInView()) {
+      this.markingRead = true;
+      cx.spawn(async cx => {
+        try { await this.refresh(cx); } finally { this.markingRead = false; }
+      });
+    }
     const agents = this.liveAgents();
     const byTerminal = new Map(agents.map(a => [a.terminal, a]));
     const room = this.activeRoom;
-    const candidates = this.mentionHit ? filterMentionCandidates(agents, this.mentionHit.query) : [];
+    const candidates = this.mentionHit ? this.rankCandidates(agents, this.mentionHit.query) : [];
     if (candidates.length > 0 && this.mentionIndex >= candidates.length) {
       this.mentionIndex = candidates.length - 1;
     }
@@ -683,7 +997,14 @@ export default class HerdrChat extends View {
     const noticeKey = rawNotice ? `${room.id}:${rawNotice.seq}:${rawNotice.text}` : null;
     const latestNotice = (!hideAgentProseNotice && noticeKey && noticeKey !== this.dismissedNoticeKey) ? rawNotice : null;
 
+    const unsent = this.unsentDrafts?.get(room.id) ?? [];
+    const pickerContext = !this.mentionHit ? null : candidates.length > 0 ? PICKER_CONTEXT : PICKER_EMPTY_CONTEXT;
     return v_flex().id("chat-stage-root").track_focus(this.handle).size_full().bg(t.background)
+      .when(Boolean(pickerContext), el => el.key_context(pickerContext))
+      .on_action(`${PICKER_ACTION}picker_prev`, (_e, cx) => this.pickerStep(-1, cx))
+      .on_action(`${PICKER_ACTION}picker_next`, (_e, cx) => this.pickerStep(1, cx))
+      .on_action(`${PICKER_ACTION}picker_accept`, (_e, cx) => this.pickerAccept(cx))
+      .on_action(`${PICKER_ACTION}picker_close`, (_e, cx) => this.pickerClose(cx))
       .on_drop((e, cx) => this.attachPaths(e?.paths, cx))
       .on_key_down((e, cx) => {
         const k = e.key;
@@ -791,11 +1112,7 @@ export default class HerdrChat extends View {
             .on_click(() => run("layout.select", { stack: STAGE_STACK, child: WORK_CHILD }))
             .child(svg(ICON("terminal")).size(12))
             .child("Terminals"))
-          .child(div().id("stage-del").size(26).rounded(6).flex().items_center().justify_center().cursor_pointer()
-            .text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.blocked))
-            .tooltip(`Delete #${room.id}`)
-            .on_click(() => this.openDeleteDialog(room))
-            .child(svg(ICON("x")).size(13)))))
+))
       // Paused circuit-breaker banner
       .when(Boolean(room.paused), el => el.child(
         h_flex().px(20).py(8).gap(12).items_center().justify_between().bg(t.surface).border_b(1).border_color(t.border)
@@ -905,6 +1222,18 @@ export default class HerdrChat extends View {
                   cx.notify();
                 }).child("×")),
           ))
+          .when(Boolean(unsent.length) && !this.mentionHit, el => el.child(
+            h_flex().px(12).py(6).rounded(8).bg(t.surface).border_1().border_color(t.blocked).gap(8).items_center()
+              .child(div().size(6).rounded(3).bg(t.blocked))
+              .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.muted)
+                .child(`${unsent.length === 1 ? "1 message" : `${unsent.length} messages`} failed to send: ${unsent[unsent.length - 1].text.split("\n")[0]}`))
+              .child(div().id("chat-unsent-restore").px(6).cursor_pointer().text_size(11.5).font_medium().text_color(t.accent)
+                .hover(s => s.opacity(0.8))
+                .on_click((_e, cx) => this.restoreUnsent(room.id, cx)).child("Restore"))
+              .child(div().id("chat-unsent-discard").px(4).cursor_pointer().text_size(11.5).text_color(t.dim)
+                .hover(s => s.text_color(t.foreground))
+                .on_click((_e, cx) => { this.dropUnsent(room.id, unsent[unsent.length - 1]); cx.notify(); }).child("Discard")),
+          ))
           .when(this.attachedFiles.length > 0 && !this.mentionHit, el => el.child(
             h_flex().w_full().gap(6).flex_wrap().items_center()
               .children(this.attachedFiles.map((filePath, idx) =>
@@ -948,6 +1277,9 @@ export default class HerdrChat extends View {
                           .on_click((_e, cx) => this.insertMention(agent, cx))
                           .child(div().w(2).h(16).flex_none().rounded(1).bg(active ? t.accent : t.popover))
                           .child(this.agentIcon(agent, t, 15))
+                          .when(Boolean(agent.inRoom), row => row.child(
+                            div().px(6).py(1).flex_none().rounded(4).bg(t.selected).text_size(10).font_medium().text_color(t.accent).child("in room"),
+                          ))
                           .when(Boolean(agent.spaceName), row => row.child(
                             div().px(6).py(1).flex_none().rounded(4).bg(t.raised).text_size(10).text_color(t.muted).child(agent.spaceName),
                           ))
@@ -961,14 +1293,14 @@ export default class HerdrChat extends View {
               }),
           ))
           .child(v_flex().w_full().gap(6)
-            .child(h_flex().id("chat-composer-card").w_full().h(44).px(8).gap(8).items_center().rounded(11).bg(t.surface)
+            .child(h_flex().id("chat-composer-card").w_full().min_h(44).px(8).py(8).gap(8).items_end().rounded(11).bg(t.surface)
               .border_1().border_color(this.composerFocused ? t.input : t.border)
               .child(h_flex().id("chat-attach-btn").size(28).flex_none().rounded(7).items_center().justify_center().cursor_pointer()
                 .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))
                 .tooltip("Attach files (or drag & drop files onto chat)")
                 .on_click((_e, cx) => { cx.spawn(async cx => { await this.attachFromPicker(cx); }); })
                 .child(svg(ICON("files")).size(14)))
-              .child(Input.new(this.composer).flex_1().min_w(0).h(26).text_size(13).text_color(t.foreground)
+              .child(Textarea.new(this.composer).flex_1().min_w(0).text_size(13).text_color(t.foreground)
                 .token(ctx => h_flex()
                   .h(Math.max(18, Math.round((ctx.line_height || 20) - 2)))
                   .px(6).rounded(5).items_center()
@@ -981,16 +1313,18 @@ export default class HerdrChat extends View {
                 .text_size(12).font_medium()
                 .text_color(canSend ? "#ffffff" : t.dim)
                 .when(canSend, el => el.hover(s => s.opacity(0.9)))
-                .on_click((_e, cx) => { if (canSend) cx.spawn(async cx => { await this.sendMessage(cx); }); })
+                .on_click((_e, cx) => { if (canSend) this.submitDraft(cx); })
                 .child(this.busy ? "Sending…" : "Send")))
             .child(h_flex().px(6).items_center().justify_between().text_size(10.5).text_color(t.dim)
-              .child("Only explicit @mentions wake agents · ↑↓ move · ↵ / Tab insert · Paste image (⌘V) or drag files")
+              .child("Only explicit @mentions wake agents · ↵ send · ⇧↵ newline · ↑↓ move · ↵ / Tab insert · Paste image (⌘V) or drag files")
               .child("Alt+↑↓ switch room")))));
   }
 
   render(cx) {
     const t = theme();
     if (this.dialogSpec) return this.renderConfirmDialog(t);
+    if (this.menuSpec) return this.renderRoomMenu(t);
+    if (this.renameSpec) return this.renderRenameDialog(t);
     return this.sidebarMode ? this.renderSidebar(t, cx) : this.renderStage(t, cx);
   }
 }

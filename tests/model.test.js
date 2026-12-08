@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  activeMemberSignals, composeMessageWithFiles, fileBaseName,
-  filterMentionCandidates, formatLocalTime, formatMessageMarkdown, isImagePath,
+  activeMemberSignals, compactAge, roomStatus, composeMessageWithFiles, roomLastActive, fileBaseName,
+  filterMentionCandidates, formatLocalTime, formatMessageMarkdown, enterCandidateFor, enterNewlineEdit, failedDraftDisposition, settledRoomId, isImagePath,
   liveAgentsFromHerdr, liveAgentsFromTerminals,
-  memberNoReplyHint, mentionQueryAtCursor, mergeAttachedFiles, stepIndex, unreadCount, visibleWindow,
+  memberNoReplyHint, mentionQueryAtCursor, mergeAttachedFiles, preserveLineBreaks, prioritizeRoomMembers, resolveComposerEnter, stepIndex, unreadCount, visibleWindow,
 } from "../desktop/mods/herdr-chat/model.js";
 
 test("liveAgentsFromTerminals discovers running agents without registration", () => {
@@ -143,4 +143,200 @@ test("liveAgentsFromHerdr aligns displayName and order with Herdr Agents panel a
   assert.deepEqual(filterMentionCandidates(merged, "ot").map(a => a.terminal), ["t1ks"]);
   assert.equal(isImagePath("/tmp/a.png"), true);
   assert.equal(isImagePath("/tmp/a.txt"), false);
+});
+
+test("enterNewlineEdit recovers the caret or selection an Enter newline replaced", () => {
+  assert.deepEqual(enterNewlineEdit("hello", "hello\n", 6), { start: 5, end: 5 });
+  assert.deepEqual(enterNewlineEdit("hello world", "hello\n world", 6), { start: 5, end: 5 });
+  assert.deepEqual(enterNewlineEdit("hi @co", "hi @co\n", 7), { start: 6, end: 6 });
+  assert.deepEqual(enterNewlineEdit("", "\n", 1), { start: 0, end: 0 });
+  // Selected "cd" in "abcdef", Enter: textarea yields "ab\nef"; rollback must restore the full draft.
+  assert.deepEqual(enterNewlineEdit("abcdef", "ab\nef", 3), { start: 2, end: 4 });
+  assert.deepEqual(enterNewlineEdit("abcdef", "\n", 1), { start: 0, end: 6 });
+  assert.equal(enterNewlineEdit("hello", "hello!", 6), null);
+  assert.equal(enterNewlineEdit("hello", "hel\nlo", 6), null);
+  assert.equal(enterNewlineEdit("ab", "a\n\nb", 3), null);
+  assert.equal(enterNewlineEdit("ab", "ab\n", 2), null);
+});
+
+test("preserveLineBreaks keeps typed line breaks but never alters code", () => {
+  assert.equal(preserveLineBreaks("line one\nline two"), "line one  \nline two");
+  assert.equal(preserveLineBreaks("para\n\nnext"), "para\n\nnext");
+  const backtick = "a\n```sh\nmake \\\n  all\nx\n```\nb";
+  assert.equal(preserveLineBreaks(backtick), backtick);
+  const tilde = "run:\n\n~~~sh\nmake \\\n  all\n~~~\ndone\nok";
+  assert.equal(preserveLineBreaks(tilde), "run:\n\n~~~sh\nmake \\\n  all\n~~~\ndone  \nok");
+  const longFence = "````\n```\ninner\n```\nstill code\n````";
+  assert.equal(preserveLineBreaks(longFence), longFence);
+  const indented = "cmd:\n\n    make \\\n      all\n    next\n\nafter";
+  assert.equal(preserveLineBreaks(indented), indented);
+  assert.equal(preserveLineBreaks("ends with break  \nnext"), "ends with break  \nnext");
+  assert.equal(formatMessageMarkdown("hi @cc\nthanks"), "hi [@cc](mention://cc)  \nthanks");
+});
+
+test("prioritizeRoomMembers lists room members first, most recently active first", () => {
+  const agents = [
+    { handle: "alpha", terminal: "t1" },
+    { handle: "beta", terminal: "t2" },
+    { handle: "gamma", terminal: "t3" },
+    { handle: "delta", terminal: "t4" },
+  ];
+  const room = { members: { t3: { terminal: "t3", alias: "gamma" }, t4: { terminal: "t4", alias: "delta-old" } } };
+  const messages = [
+    { seq: 1, from_type: "human", mentions: ["gamma"] },
+    { seq: 2, from_type: "human", mentions: ["delta"] },
+    { seq: 3, from_type: "agent", from_terminal: "t3" },
+    { seq: 4, from_type: "agent", from_terminal: "t4" },
+  ];
+  const ranked = prioritizeRoomMembers(agents, room, messages);
+  assert.deepEqual(ranked.map(a => a.handle), ["delta", "gamma", "alpha", "beta"]);
+  assert.deepEqual(ranked.map(a => Boolean(a.inRoom)), [true, true, false, false]);
+  assert.equal(agents[2].inRoom, undefined, "input is not mutated");
+  // Mention recency counts too; no members means the order is untouched.
+  assert.deepEqual(prioritizeRoomMembers(agents, room, [...messages, { seq: 5, mentions: ["gamma"] }]).map(a => a.handle).slice(0, 2), ["gamma", "delta"]);
+  assert.equal(prioritizeRoomMembers(agents, { members: {} }, messages), agents);
+  // Filtered candidate lists keep only what matched.
+  assert.deepEqual(prioritizeRoomMembers([agents[0], agents[2]], room, messages).map(a => a.handle), ["gamma", "alpha"]);
+});
+
+test("composer Enter: snapshot is consumed in the host's change -> submit order and never leaks into later input", () => {
+  const before = { text: "abcdef", tokens: [] };
+  // Select "cd", plain Enter: host emits change ("ab\nef", caret 3) then submit.
+  const cand = enterCandidateFor(before, "ab\nef", { start: 3, end: 3 }, { hit: null, index: 0 });
+  const rollback = resolveComposerEnter(cand, "ab\nef", false);
+  assert.deepEqual(rollback, { content: before, span: { start: 2, end: 4 }, hit: null, index: 0 });
+  // Shift+Enter keeps the newline.
+  assert.equal(resolveComposerEnter(cand, "ab\nef", true), null);
+  // A later keystroke replaces the snapshot, so a stale one can never roll back new text.
+  const next = enterCandidateFor({ text: "ab\nef", tokens: [] }, "ab\nXef", { start: 4, end: 4 });
+  assert.equal(next, null);
+  assert.equal(resolveComposerEnter(cand, "ab\nXef", false), null);
+  // Pasting a lone newline creates a snapshot, but with no submit it is simply replaced by the next edit.
+  const pasted = enterCandidateFor({ text: "hi @co", tokens: [] }, "hi @co\n", { start: 7, end: 7 }, { hit: { query: "co" }, index: 1 });
+  assert.equal(pasted.hit.query, "co");
+  assert.equal(resolveComposerEnter(pasted, "hi @co\nx", false), null);
+  // A non-collapsed selection after the edit is never an Enter.
+  assert.equal(enterCandidateFor(before, "ab\nef", { start: 2, end: 3 }), null);
+});
+
+test("preserveLineBreaks leaves code inside block quotes untouched", () => {
+  const quoted = "> note:\n>\n> ~~~sh\n> make \\\n>   all\n> ~~~\n> done\n> ok";
+  assert.equal(preserveLineBreaks(quoted), "> note:\n>\n> ~~~sh\n> make \\\n>   all\n> ~~~\n> done  \n> ok");
+  const quotedIndented = "> cmd:\n>\n>     make \\\n>       all\n>\n> after";
+  assert.equal(preserveLineBreaks(quotedIndented), quotedIndented);
+  assert.equal(preserveLineBreaks("> line one\n> line two"), "> line one  \n> line two");
+});
+
+test("failedDraftDisposition keeps a failed message whole and in its own room", () => {
+  const failed = { roomId: "A", text: "old message\n\nFiles:\n- /tmp/a.png", content: { text: "old message", tokens: [] }, files: ["/tmp/a.png"] };
+  // Still in A with an empty composer: put it straight back.
+  assert.equal(failedDraftDisposition({ roomId: "A", text: "", files: [] }, failed), "restore");
+  // Typed a new draft in A while it was sending: keep both apart, never merge files into the new text.
+  assert.equal(failedDraftDisposition({ roomId: "A", text: "new draft", files: [] }, failed), "keep");
+  assert.equal(failedDraftDisposition({ roomId: "A", text: "", files: ["/tmp/b.png"] }, failed), "keep");
+  // Switched to an empty room B: never move A's message into B.
+  assert.equal(failedDraftDisposition({ roomId: "B", text: "", files: [] }, failed), "keep");
+  assert.equal(failedDraftDisposition({ roomId: null, text: "", files: [] }, failed), "keep");
+});
+
+test("preserveLineBreaks matches a fence's closer at the quote level it opened at", () => {
+  const literal = "~~~\n> ~~~\nalpha\nbeta\n~~~";
+  assert.equal(preserveLineBreaks(literal), literal);
+  // A quoted fence still closes on its quoted closer, and ends with the quote.
+  assert.equal(preserveLineBreaks("> ~~~\n> code\n> ~~~\n> a\n> b"), "> ~~~\n> code\n> ~~~\n> a  \n> b");
+  assert.equal(preserveLineBreaks("> ~~~\n> code\nout one\nout two"), "> ~~~\n> code\nout one  \nout two");
+});
+
+test("failedDraftDisposition treats a lone newline typed meanwhile as a draft", () => {
+  const failed = { roomId: "A", text: "old", files: [] };
+  assert.equal(failedDraftDisposition({ roomId: "A", text: "\n", files: [] }, failed), "keep");
+  assert.equal(failedDraftDisposition({ roomId: "A", text: " ", files: [] }, failed), "keep");
+});
+
+test("a post failing mid room switch stays with its own room (A post -> click B -> A fails -> B read returns)", async () => {
+  const deferred = () => { let resolve, reject; const p = new Promise((res, rej) => { resolve = res; reject = rej; }); return { p, resolve, reject }; };
+  // Mirrors main.js: shared selection, loaded activeRoom, loadingRoomId, composer, unsent list.
+  const state = { selected: "A", active: "A", loading: null, text: "", files: [], unsent: [] };
+  const composerRoom = () => settledRoomId(state.active, state.selected, state.loading);
+  const post = deferred();
+  const read = deferred();
+  const payload = { roomId: composerRoom(), text: "old message", files: ["/tmp/a.png"] };
+  assert.equal(payload.roomId, "A");
+  const posting = post.p.catch(() => {
+    if (failedDraftDisposition({ roomId: composerRoom(), text: state.text, files: state.files }, payload) === "restore") {
+      state.text = payload.text;
+      state.files = payload.files;
+    } else {
+      state.unsent.push(payload);
+    }
+  });
+  // Click B: openRoom sets the shared selection, refresh starts loading B.
+  state.selected = "B";
+  state.loading = "B";
+  const loading = read.p.then(room => { state.active = room; state.loading = null; });
+  assert.equal(composerRoom(), null, "mid-switch the composer belongs to no room");
+  post.reject(new Error("cli failed"));
+  await posting;
+  read.resolve("B");
+  await loading;
+  assert.equal(state.active, "B");
+  assert.deepEqual([state.text, state.files], ["", []], "B's composer stays empty");
+  assert.deepEqual(state.unsent.map(p => p.roomId), ["A"], "A keeps its unsent message");
+  // Back in A once loaded, Restore is allowed again.
+  state.selected = "A"; state.active = "A";
+  assert.equal(failedDraftDisposition({ roomId: composerRoom(), text: state.text, files: state.files }, payload), "restore");
+});
+
+test("settledRoomId is null while the selected room differs from the loaded one", () => {
+  assert.equal(settledRoomId("A", "A", null), "A");
+  assert.equal(settledRoomId("A", "A", "A"), "A");
+  assert.equal(settledRoomId("A", "B", null), null);
+  assert.equal(settledRoomId("A", "A", "B"), null);
+  assert.equal(settledRoomId(null, "A", null), null);
+});
+
+test("compactAge and roomLastActive match Herdr's agent list format", () => {
+  assert.equal(compactAge(20 * 1000), "<1m");
+  assert.equal(compactAge(10 * 60000), "10m");
+  assert.equal(compactAge(2 * 3600000 + 59 * 60000), "2h");
+  assert.equal(compactAge(26 * 3600000), "1d");
+  assert.equal(compactAge(-5000), "<1m");
+  assert.equal(compactAge(NaN), "");
+  assert.equal(roomLastActive({ last_message_at: "2026-12-08T06:00:00.000Z", updated_at: "2026-12-08T07:00:00.000Z" }), Date.parse("2026-12-08T06:00:00.000Z"));
+  assert.equal(roomLastActive({ updated_at: "2026-12-08T07:00:00.000Z" }), Date.parse("2026-12-08T07:00:00.000Z"));
+  assert.ok(Number.isNaN(roomLastActive({})));
+});
+
+test("roomStatus summarises a room the way the Agents list marks an agent", () => {
+  const room = { last_seq: 5, members: {
+    t1: { terminal: "t1", alias: "a", pending_reply: { seq: 4 }, last_read_seq: 4 },
+    t2: { terminal: "t2", alias: "b", pending_reply: null, last_read_seq: 5 },
+  } };
+  const live = (s1, s2) => new Map([["t1", { status: s1 }], ["t2", { status: s2 }]]);
+  assert.equal(roomStatus(room, live("blocked", "working"), 0), "blocked");
+  assert.equal(roomStatus(room, live("working", "idle"), 0), "working");
+  assert.equal(roomStatus(room, live("done", "idle"), 2), "done");
+  assert.equal(roomStatus(room, live("done", "idle"), 0), "idle");
+  assert.equal(roomStatus({ members: {} }, new Map(), 0), "idle");
+});
+
+test("roomLastActive ignores updated_at once last_message_at is known", () => {
+  assert.equal(roomLastActive({ last_message_at: null, created_at: "2026-12-08T01:00:00.000Z", updated_at: "2026-12-08T09:00:00.000Z" }), Date.parse("2026-12-08T01:00:00.000Z"));
+  assert.equal(roomLastActive({ last_message_at: "2026-12-08T04:00:00.000Z", updated_at: "2026-12-08T09:00:00.000Z" }), Date.parse("2026-12-08T04:00:00.000Z"));
+});
+
+test("room status only follows deliveries this room made, in the turn they started", () => {
+  // One agent in rooms A and B; only B @mentioned it (pending_reply at turn 13).
+  const roomA = { last_seq: 3, members: { t1: { terminal: "t1", alias: "a", pending_reply: null, last_read_seq: 1 } } };
+  const roomB = { last_seq: 5, members: { t1: { terminal: "t1", alias: "a", pending_reply: { seq: 5, turn: 13 }, last_read_seq: 5 } } };
+  const blockedInB = new Map([["t1", { status: "blocked", turn: 13 }]]);
+  assert.equal(roomStatus(roomB, blockedInB, 0), "blocked");
+  assert.equal(roomStatus(roomA, blockedInB, 0), "idle", "A's plain messages never woke it");
+  assert.deepEqual(activeMemberSignals(roomA, blockedInB).map(s => s.kind), ["queued"]);
+  // It ends B's turn without replying (turn advances), then starts other work: B stays idle.
+  assert.equal(roomStatus(roomB, new Map([["t1", { status: "done", turn: 14 }]]), 0), "idle");
+  assert.equal(roomStatus(roomB, new Map([["t1", { status: "working", turn: 14 }]]), 0), "idle");
+  assert.equal(roomStatus(roomB, new Map([["t1", { status: "working", turn: 13 }]]), 0), "working");
+  // No turn numbers: a pending delivery still counts.
+  assert.equal(roomStatus({ members: { t1: { terminal: "t1", alias: "a", pending_reply: { seq: 1 } } } }, new Map([["t1", { status: "working" }]]), 0), "working");
 });
